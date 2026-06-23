@@ -45,6 +45,7 @@
 #include "led_task.hpp"
 #include "lt_timer.hpp"
 #include "mic_lip_sync_task.hpp"
+#include "nfc_task.hpp"
 #include "qr_task.hpp"
 #include "render_task.hpp"
 #include "servo_limits.hpp"
@@ -378,6 +379,7 @@ void demo_loop(const std::string& jtts_config_json, bool has_battery, bool is_at
     constexpr std::uint8_t kStrokePeakIntensity = 3;
     constexpr std::uint32_t kStrokeGapMs = 600;
     constexpr std::uint32_t kNadenadeCooldownMs = 4000;
+    constexpr bool kNadenadeEnabled = false;
     std::array<std::uint32_t, 3> stroke_hit_ms{0, 0, 0}; // first-hit-3 time per zone (0 = not yet)
     std::uint32_t stroke_active_ms = 0;   // last time any zone was non-zero
     std::uint32_t next_nadenade_ms = 0;   // earliest time we'll trigger again
@@ -573,6 +575,21 @@ void demo_loop(const std::string& jtts_config_json, bool has_battery, bool is_at
             continue;
         }
 
+        if (allow_full_demo && speech.is_speaking()) {
+            g_state->mouth_open.store(speech.current_mouth_open(), std::memory_order_relaxed);
+        }
+
+        if (allow_full_demo && !speech.is_speaking()) {
+            std::string nfc_reading;
+            if (g_state->take_nfc_speech(nfc_reading)) {
+                if (!speech.say(app::decode_utf8(nfc_reading))) {
+                    ESP_LOGW(kTag, "nfc speech synthesis failed: %s", nfc_reading.c_str());
+                } else {
+                    next_speech_ms = now_ms + rand_range_ms(kSpeechMinMs, kSpeechMaxMs);
+                }
+            }
+        }
+
         if (allow_full_demo) {
             // When idle jtts babble is enabled, drive the mouth from the
             // speech envelope and run the Wi-Fi check + random babble. When
@@ -629,7 +646,7 @@ void demo_loop(const std::string& jtts_config_json, bool has_battery, bool is_at
         // across the three zones. On a completed stroke, run a quick happy
         // head-wobble. The wobble blocks demo_loop's normal scheduling for
         // ~1.4 s but the render and servo tasks keep running.
-        if (g_touch != nullptr && !wifi_warning_active && now_ms >= next_nadenade_ms) {
+        if (kNadenadeEnabled && g_touch != nullptr && !wifi_warning_active && now_ms >= next_nadenade_ms) {
             const auto reading = g_touch->read();
             const std::uint8_t f = reading.front(), mid = reading.middle(), bk = reading.back();
             const std::uint8_t mx = std::max({f, mid, bk});
@@ -1480,6 +1497,7 @@ extern "C" void app_main()
     } else if (kLedTaskDisabledForDebug) {
         ESP_LOGW(kTag, "led_task intentionally NOT started (kLedTaskDisabledForDebug)");
     }
+    stackchan::app::start_nfc_task(*g_state);
     // The conversation task waits for Wi-Fi internally, then takes over the
     // I2S bus for always-on voice chat. Started after the boot-time mic test
     // so the two never contend for the bus. Gated by Kconfig so the AtomS3

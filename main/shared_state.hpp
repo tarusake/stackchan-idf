@@ -285,6 +285,31 @@ public:
         return lt_config_json_;
     }
 
+    // One-shot kana announcement requested by the NFC task. The demo loop,
+    // which owns Speech / jtts playback, consumes this when the speaker is
+    // free so the NFC worker never fights other audio paths.
+    void set_nfc_speech(std::string_view reading)
+    {
+        std::lock_guard lock{nfc_speech_mutex_};
+        nfc_speech_reading_.assign(reading);
+        nfc_speech_pending_.store(true, std::memory_order_release);
+    }
+
+    bool take_nfc_speech(std::string& reading_out)
+    {
+        if (!nfc_speech_pending_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard lock{nfc_speech_mutex_};
+        if (!nfc_speech_pending_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        reading_out = std::move(nfc_speech_reading_);
+        nfc_speech_reading_.clear();
+        nfc_speech_pending_.store(false, std::memory_order_release);
+        return true;
+    }
+
     // Live avatar DSL bytecode (the .avbc binary the avatar_vm runs). Set at
     // boot from NVS (empty if none persisted), and replaced live via the BLE /
     // Wi-Fi upload sinks. The render task polls the version, and on a bump
@@ -386,6 +411,10 @@ private:
     mutable std::mutex lt_config_mutex_;
     std::string lt_config_json_;
     std::atomic<std::uint32_t> lt_config_version_{0};
+
+    mutable std::mutex nfc_speech_mutex_;
+    std::string nfc_speech_reading_;
+    std::atomic<bool> nfc_speech_pending_{false};
 
     mutable std::mutex audio_metrics_mutex_;
     AudioMetrics audio_metrics_{};

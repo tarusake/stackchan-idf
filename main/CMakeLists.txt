@@ -5,6 +5,7 @@ set(_main_priv_reqs
     conversation
     config_service
     wifi_config_service
+    M5Unit-NFC
     jtts
     telegram
     espressif__esp_audio_codec
@@ -40,6 +41,7 @@ set(_main_srcs
     "led_task.cpp"
     "lt_timer.cpp"
     "mic_lip_sync_task.cpp"
+    "nfc_task.cpp"
     "qr_task.cpp"
     "render_task.cpp"
     "servo_limits.cpp"
