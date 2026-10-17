@@ -1,4 +1,4 @@
-IDF_PATH    ?= $(HOME)/esp-idf/5.4.2
+IDF_PATH    ?= $(HOME)/esp-idf/5.5.5
 IDF_EXPORTS  = $(IDF_PATH)/export.sh
 TARGET      ?= esp32s3
 
@@ -50,7 +50,7 @@ endif
 
 .PHONY: build clean set-target flash flash-monitor monitor monitor-log erase-flash \
         build-docker docker-shell docker-clean \
-        audio-cli audio-play audio-test
+        audio-cli audio-play audio-test recovery-build pack
 
 # Capture serial output non-interactively (for CI / agent contexts where
 # idf.py monitor refuses to attach without a TTY). SECONDS defaults to 8.
@@ -60,9 +60,20 @@ MONITOR_LOG_SECONDS ?= 8
 
 set-target:
 	bash -c "source $(IDF_EXPORTS) && idf.py -B $(BUILD_DIR) -DSDKCONFIG=$(BUILD_DIR)/sdkconfig -DSDKCONFIG_DEFAULTS='$(SDKCONFIG_DEFAULTS_HW)' set-target $(TARGET)"
+	$(MAKE) normalize-lock
 
 build:
 	bash -c "source $(IDF_EXPORTS) && idf.py -B $(BUILD_DIR) -DSDKCONFIG=$(BUILD_DIR)/sdkconfig -DSDKCONFIG_DEFAULTS='$(SDKCONFIG_DEFAULTS_HW)' build"
+	$(MAKE) normalize-lock
+
+# dependencies.lock is committed so CI and local builds resolve the same
+# managed-component versions. The component manager rewrites the local
+# (override_path) M5GFX entry with an ABSOLUTE path on every configure, which
+# would make the file machine-specific; rewrite it back to a project-relative
+# path (the manager accepts that form). Run after every build / set-target.
+.PHONY: normalize-lock
+normalize-lock:
+	@sed -i 's|path: $(CURDIR)/third_party/m5gfx|path: third_party/m5gfx|' dependencies.lock 2>/dev/null || true
 
 flash:
 	bash -c "source $(IDF_EXPORTS) && idf.py -B $(BUILD_DIR) $(IDFPY_PORT) flash"
@@ -206,3 +217,15 @@ docker-shell:
 			git config --global --add safe.directory "$(DOCKER_WORKDIR)" && \
 			. "$$IDF_PATH/export.sh" && \
 			exec bash'
+
+# --- ADR-001 release packaging ---------------------------------------------
+# Main (build-$(BOARD)) と Recovery (recovery/build-$(BOARD)) を揃えてから、
+# 機体に書く一式 + flash_manifest.json + 結合イメージを release/$(BOARD) に作る。
+VERSION ?= $(shell git describe --tags --always --dirty)
+
+recovery-build:
+	$(MAKE) -C recovery set-target BOARD=$(BOARD) IDF_PATH=$(IDF_PATH)
+	$(MAKE) -C recovery build BOARD=$(BOARD) IDF_PATH=$(IDF_PATH)
+
+pack:
+	python3 script/pack_release.py --board $(BOARD) --version $(VERSION) --out release/$(BOARD)

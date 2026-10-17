@@ -1,6 +1,6 @@
 # stackchan-idf
 
-M5Stack CoreS3 向けスタックチャン ファームウェア (ESP-IDF 5.4 / C++20)。
+M5Stack CoreS3 向けスタックチャン ファームウェア (ESP-IDF 5.5 / C++20)。
 
 ## ライセンス
 
@@ -27,8 +27,8 @@ idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-`components/M5Unified` / `components/M5GFX` / `components/tl_expected/expected`
-は upstream を指す submodule。M5Unified `RTC_PowerHub_Class::setAlarmIRQ` の
+`components/M5Unified` / `third_party/m5gfx` / `components/tl_expected/expected`
+は upstream を指す submodule。M5GFX は `components/` の外に置き、`main/idf_component.yml` の `m5stack/m5gfx` を `override_path` でそこへ向けている (managed component との 2 コピー化を防ぐため。詳細 docs/known_issues.md §5)。M5Unified `RTC_PowerHub_Class::setAlarmIRQ` の
 `buf` 初期化未指定が GCC `-Werror=maybe-uninitialized` に引っかかるため、
 [patches/m5unified.patch](patches/m5unified.patch) を
 [tools/apply-m5-patches.sh](tools/apply-m5-patches.sh) で適用する。
@@ -88,6 +88,18 @@ ON にする時は `set_servo_power(true)` を呼んで **200 ms 待ってから
   - Yaw: ID = 1, zero_pos = 460
   - Pitch: ID = 2, zero_pos = 620
   - 1 step ≈ 0.3125° (`deg = (raw - zero) * 5 / 16`)
+
+## ドキュメント更新の義務
+
+機能の追加・変更・削除をしたら、**同じコミット (または同じ PR) で README.md を更新する**:
+
+- 「機能」節の該当項目 (新機能は追記、挙動が変わったら書き換え、消したら削除)
+- 「動作モードと機能の対応」表 — 機能がどの動作モードで動くか (排他条件・ボード制限を含む)
+- 「対応ボード」表 — ボード依存の機能なら
+- 設定項目を足したら、その設定がどこから変えられるか (BLE / Wi-Fi / 本体 UI) と即時反映か再起動かも
+
+README は利用者向けの言葉で書く (ADR 番号・コンポーネント名・内部用語は書かない)。
+リリースノート (`docs/releases/<tag>.md`) とは別物 — README は「現在の状態」、リリースノートは「その版での変化」。
 
 ## プロジェクト固有メモ
 

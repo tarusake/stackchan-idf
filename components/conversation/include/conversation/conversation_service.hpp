@@ -42,6 +42,11 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string parameters_json;
+    // Gemini Live: declare the function NON_BLOCKING — the model keeps
+    // talking after the call and the result may be delivered later via
+    // submit_tool_result with "scheduling" in the response. Ignored by
+    // other providers.
+    bool non_blocking = false;
 };
 
 struct ConversationConfig {
@@ -151,7 +156,24 @@ public:
     // backend generating/streaming and return the session to listening.
     virtual tl::expected<void, ConversationError> cancel_response() = 0;
 
+    // Inject a text turn (as if the user had typed it) and ask the model to
+    // respond. Used to hand asynchronous results (e.g. an answer from a
+    // delegated agent) back into the live session so the model voices them.
+    // Backends without a text input path return InvalidState.
+    virtual tl::expected<void, ConversationError> push_text(std::string_view /*text*/)
+    {
+        return tl::unexpected{ConversationError::InvalidState};
+    }
+
     virtual ConversationState state() const = 0;
+
+    // Number of mic-uplink chunks evicted (oldest-dropped) from the client's
+    // audio TX queue because the WebSocket sender could not keep up,
+    // cumulative since the last start(). Polled by the application at
+    // end-of-turn so uplink congestion shows up in the audio-metrics snapshot
+    // instead of as per-chunk log spam. Backends without a client-side TX
+    // queue keep the default 0.
+    virtual std::uint32_t tx_evicted_chunks() const { return 0; }
 };
 
 } // namespace stackchan::conversation

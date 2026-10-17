@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include "audio_stream_sink.hpp"
 
 #include <algorithm>
@@ -251,7 +252,7 @@ void update_mouth(const std::int16_t* samples, std::size_t n)
     constexpr float kRelease = 0.65f;
     const float a = (target > g_mouth_smoothed) ? kAttack : kRelease;
     g_mouth_smoothed += a * (target - g_mouth_smoothed);
-    g_state->mouth_open.store(g_mouth_smoothed, std::memory_order_relaxed);
+    g_state->face.mouth_open.store(g_mouth_smoothed, std::memory_order_relaxed);
 }
 
 // --- Worker ----------------------------------------------------------
@@ -312,7 +313,7 @@ void worker_task(void* /*arg*/)
         }
         if (g_state != nullptr) {
             g_state->audio_stream_active.store(false, std::memory_order_release);
-            g_state->mouth_open.store(0.0f, std::memory_order_relaxed);
+            g_state->face.mouth_open.store(0.0f, std::memory_order_relaxed);
         }
         close_decoder();
         ring.write = ring.read = 0;
@@ -453,7 +454,7 @@ void worker_task(void* /*arg*/)
                 // is plenty given the conv-task polls every 100 ms.
                 const auto wait_started = xTaskGetTickCount();
                 while (g_state != nullptr &&
-                       !g_state->conversation_yielded_i2s.load(std::memory_order_acquire)) {
+                       !g_state->conv.yielded_i2s.load(std::memory_order_acquire)) {
                     if (xTaskGetTickCount() - wait_started > pdMS_TO_TICKS(500)) break;
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
@@ -551,7 +552,7 @@ void start(SharedState& state, bool conversation_enabled)
     // and BLE throughput collapses from ~22 KiB/s to ~10 KiB/s.
     if (xTaskCreatePinnedToCoreWithCaps(worker_task, "audio-stream", 8192, nullptr,
                                          tskIDLE_PRIORITY + 7, &g_worker, 1,
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                                         stackchan::kNoFlashTaskStackCaps) != pdPASS) {
         ESP_LOGE(kTag, "xTaskCreate audio-stream failed");
         return;
     }

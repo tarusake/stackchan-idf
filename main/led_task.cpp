@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include "led_task.hpp"
 
 #include <array>
@@ -28,6 +29,14 @@ constexpr std::uint8_t kModeOff = 0;
 constexpr std::uint8_t kModeSolid = 1;
 constexpr std::uint8_t kModeBreath = 2;
 constexpr std::uint8_t kModeGradient = 3;
+
+// Conversation-status override patterns (DeviceConfig::led_conv_*_pattern).
+constexpr std::uint8_t kConvNone = 0;
+constexpr std::uint8_t kConvSolid = 1;
+constexpr std::uint8_t kConvBreath = 2;
+constexpr std::uint8_t kConvSpin = 3;
+constexpr std::uint8_t kConvBlink = 4;
+constexpr std::uint8_t kConvMouth = 5;
 
 // LipSyncMode (must match config_service::LipSyncMode u8 wire values).
 constexpr std::uint8_t kLipBrightness = 0;
@@ -85,7 +94,7 @@ void led_task_entry(void* arg)
     const std::size_t n = strip.size();
     if (n == 0) {
         ESP_LOGW(kTag, "strip size = 0, exiting");
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
@@ -96,9 +105,17 @@ void led_task_entry(void* arg)
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
-        const std::uint8_t mode = state.led_mode.load(std::memory_order_relaxed);
-        const std::uint32_t color = state.led_color.load(std::memory_order_relaxed);
-        const std::uint8_t base_bright = state.led_brightness.load(std::memory_order_relaxed);
+        // Camera session: the strip refresh reaches the PY32 over In_I2C on
+        // some boards, which would re-init the I2C controller under the
+        // camera's SCCB driver. Skip the whole frame while quiesced (LEDs
+        // just hold their last state for the ~1.5 s session).
+        if (state.i2c_quiesce.load(std::memory_order_acquire)) {
+            vTaskDelayUntil(&last_wake, kPeriodTicks);
+            continue;
+        }
+        const std::uint8_t mode = state.led.mode.load(std::memory_order_relaxed);
+        const std::uint32_t color = state.led.color.load(std::memory_order_relaxed);
+        const std::uint8_t base_bright = state.led.brightness.load(std::memory_order_relaxed);
         const std::uint8_t cr = static_cast<std::uint8_t>((color >> 16) & 0xFF);
         const std::uint8_t cg = static_cast<std::uint8_t>((color >>  8) & 0xFF);
         const std::uint8_t cb = static_cast<std::uint8_t>( color        & 0xFF);
@@ -117,15 +134,15 @@ void led_task_entry(void* arg)
         //     this mode (the meter visualises the level instead).
         // All mouth_open writers (mic lip-sync, jtts babble, conversation
         // playback) feed through the same atomic.
-        const bool mouth_sync = state.led_mouth_sync_enabled.load(std::memory_order_relaxed);
-        const std::uint8_t lip_mode = state.lip_sync_mode.load(std::memory_order_relaxed);
+        const bool mouth_sync = state.led.mouth_sync_enabled.load(std::memory_order_relaxed);
+        const std::uint8_t lip_mode = state.led.lip_sync_mode.load(std::memory_order_relaxed);
         const bool level_meter_active = mouth_sync && lip_mode == kLipLevelMeter;
 
         constexpr float kMouthFloor = 0.25f;
         std::uint8_t bright = base_bright;
         float mouth = 0.0f;
         if (mouth_sync) {
-            mouth = state.mouth_open.load(std::memory_order_relaxed);
+            mouth = state.face.mouth_open.load(std::memory_order_relaxed);
             if (mouth < 0.0f) mouth = 0.0f;
             if (mouth > 1.0f) mouth = 1.0f;
             if (lip_mode == kLipBrightness) {
@@ -136,6 +153,76 @@ void led_task_entry(void* arg)
         }
 
         const float t = now_ms() / 1000.0f;
+
+        // Conversation-status feedback: mirror the top-right badge on the
+        // ears. 待受中 (Listening) and everything outside a conversation
+        // keep the user's normal animation; the three groups below take
+        // their own pattern + colour when configured (pattern != 0).
+        std::uint8_t conv_pattern = kConvNone;
+        std::uint32_t conv_color = 0;
+        if (state.led.conv_sync_enabled.load(std::memory_order_relaxed)) {
+            switch (state.conv.status.load(std::memory_order_relaxed)) {
+            case ConvStatus::UserSpeaking:
+                conv_pattern = state.led.conv_listen_pattern.load(std::memory_order_relaxed);
+                conv_color = state.led.conv_listen_color.load(std::memory_order_relaxed);
+                break;
+            case ConvStatus::Thinking:
+            case ConvStatus::ToolRunning:
+            case ConvStatus::AgentWaiting:
+                conv_pattern = state.led.conv_work_pattern.load(std::memory_order_relaxed);
+                conv_color = state.led.conv_work_color.load(std::memory_order_relaxed);
+                break;
+            case ConvStatus::Talking:
+                conv_pattern = state.led.conv_talk_pattern.load(std::memory_order_relaxed);
+                conv_color = state.led.conv_talk_color.load(std::memory_order_relaxed);
+                break;
+            default:
+                break;
+            }
+        }
+        if (conv_pattern != kConvNone) {
+            const std::uint8_t r0 = static_cast<std::uint8_t>((conv_color >> 16) & 0xFF);
+            const std::uint8_t g0 = static_cast<std::uint8_t>((conv_color >> 8) & 0xFF);
+            const std::uint8_t b0 = static_cast<std::uint8_t>(conv_color & 0xFF);
+            // Use the user's base brightness as the ceiling so the feedback
+            // never gets brighter than their normal setting (glare).
+            std::uint8_t gain = base_bright;
+            switch (conv_pattern) {
+            case kConvBreath: { // 1.5 s period — visibly "alive", faster than the idle breath
+                const float phase = std::sin(t * 2.0f * 3.14159265f / 1.5f);
+                gain = static_cast<std::uint8_t>(base_bright * ((phase * 0.5f + 0.5f) * 0.85f + 0.15f));
+                break;
+            }
+            case kConvBlink: // 0.5 s on / 0.5 s off
+                gain = (static_cast<std::uint32_t>(t * 2.0f) & 1u) ? base_bright : 0;
+                break;
+            case kConvMouth: { // follows the avatar's mouth (reply playback) with a floor
+                float m = state.face.mouth_open.load(std::memory_order_relaxed);
+                m = m < 0.0f ? 0.0f : (m > 1.0f ? 1.0f : m);
+                gain = static_cast<std::uint8_t>(base_bright * (kMouthFloor + (1.0f - kMouthFloor) * m));
+                break;
+            }
+            default:
+                break;
+            }
+            if (conv_pattern == kConvSpin) {
+                // One lit "comet" per ear (2 LEDs + dim tail) running base →
+                // apex → base once per second.
+                const std::size_t steps = kLedsPerEar;
+                const std::size_t head = static_cast<std::size_t>(t * steps) % steps;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const std::size_t k = i % kLedsPerEar;
+                    const std::size_t d = (k + steps - head) % steps; // distance behind the head
+                    const std::uint8_t g2 = d == 0 ? gain : (d == 1 ? gain / 3 : (d == 2 ? gain / 8 : 0));
+                    strip.set(i, scale8(r0, g2), scale8(g0, g2), scale8(b0, g2));
+                }
+            } else {
+                strip.fill(scale8(r0, gain), scale8(g0, gain), scale8(b0, gain));
+            }
+            (void)strip.show();
+            vTaskDelayUntil(&last_wake, kPeriodTicks);
+            continue;
+        }
 
         switch (mode) {
         case kModeSolid: {
@@ -158,7 +245,7 @@ void led_task_entry(void* arg)
             // brightness applies. Clamp the divisor so a runaway 0 doesn't
             // blow up the float division.
             const std::uint8_t period_ds = std::max<std::uint8_t>(
-                1, state.led_gradient_period_ds.load(std::memory_order_relaxed));
+                1, state.led.gradient_period_ds.load(std::memory_order_relaxed));
             const float period_s = static_cast<float>(period_ds) * 0.1f;
             const float h0 = t / period_s;
             for (std::size_t i = 0; i < n; ++i) {
@@ -215,7 +302,11 @@ void start_led_task(LedTaskArgs& args)
 {
     // 4 KiB is comfortable for the sin/HSV math + 64 B local frame buffer.
     // Core 1 keeps the I2C bursts off core 0 where NimBLE + Wi-Fi live.
-    xTaskCreatePinnedToCore(led_task_entry, "led", 4096, &args, 2, nullptr, 1);
+    // Stack in PSRAM: I2C LED strip + HSV math only, no flash / NVS access.
+    if (xTaskCreatePinnedToCoreWithCaps(led_task_entry, "led", 4096, &args, 2, nullptr, 1,
+                                        stackchan::kNoFlashTaskStackCaps) != pdPASS) {
+        ESP_LOGE(kTag, "xTaskCreate(led) failed");
+    }
 }
 
 } // namespace stackchan::app

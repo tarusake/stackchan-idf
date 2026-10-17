@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include "servo_task.hpp"
 
 #include <driver/gpio.h>
@@ -32,7 +33,7 @@ void servo_task_entry(void* arg)
     auto bus_result = scs_servo::ScsBus::create(args.bus_cfg);
     if (!bus_result) {
         ESP_LOGE(kTag, "ScsBus::create failed: %d", static_cast<int>(bus_result.error()));
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     auto bus = std::move(*bus_result);
@@ -90,7 +91,7 @@ void servo_task_entry(void* arg)
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
-        const bool range_mode = args.state->servo_range_mode.load(std::memory_order_relaxed);
+        const bool range_mode = args.state->servo.range_mode.load(std::memory_order_relaxed);
         if (range_mode) {
             if (torque_on || !last_range_mode) {
                 (void)yaw.enable_torque(false);
@@ -105,11 +106,11 @@ void servo_task_entry(void* arg)
             if (static_cast<std::int32_t>(now - next_range_poll) >= 0) {
                 next_range_poll = now + kRangePollTicks;
                 if (auto r = yaw.read_present_position()) {
-                    args.state->servo_yaw_raw.store(static_cast<std::int16_t>(*r),
+                    args.state->servo.yaw_raw.store(static_cast<std::int16_t>(*r),
                                                     std::memory_order_relaxed);
                 }
                 if (auto r = pitch.read_present_position()) {
-                    args.state->servo_pitch_raw.store(static_cast<std::int16_t>(*r),
+                    args.state->servo.pitch_raw.store(static_cast<std::int16_t>(*r),
                                                       std::memory_order_relaxed);
                 }
             }
@@ -119,13 +120,13 @@ void servo_task_entry(void* arg)
         if (last_range_mode) {
             // Exited range mode: drop stale present-position so a stale read
             // doesn't confuse the UI (re-publish on the next entry).
-            args.state->servo_yaw_raw.store(-1, std::memory_order_relaxed);
-            args.state->servo_pitch_raw.store(-1, std::memory_order_relaxed);
+            args.state->servo.yaw_raw.store(-1, std::memory_order_relaxed);
+            args.state->servo.pitch_raw.store(-1, std::memory_order_relaxed);
             last_yaw_target = last_pitch_target = 0xFFFF; // re-drive
             last_range_mode = false;
         }
 
-        const bool enabled = args.state->servo_enabled.load(std::memory_order_relaxed);
+        const bool enabled = args.state->servo.enabled.load(std::memory_order_relaxed);
         if (!enabled) {
             if (torque_on) {
                 (void)yaw.enable_torque(false);
@@ -151,8 +152,13 @@ void servo_task_entry(void* arg)
         // uses audio_stream_active. We never poll the speaker directly: its
         // isPlaying() flickers false between streamed reply segments and would
         // let the head twitch mid-reply.
-        const bool audio_active = args.state->servo_masked.load(std::memory_order_relaxed) ||
-                                  args.state->audio_stream_active.load(std::memory_order_relaxed);
+        // ダンス中 (dance_active) は音声再生中でもサーボを動かす — 電源レール
+        // 競合による音声劣化の許容度を実機で確かめるための意図的なバイパス
+        // (docs/dance-feature-research.md §2)。
+        const bool dance = args.state->servo.dance_active.load(std::memory_order_relaxed);
+        const bool audio_active = !dance &&
+                                  (args.state->servo.masked.load(std::memory_order_relaxed) ||
+                                   args.state->audio_stream_active.load(std::memory_order_relaxed));
         if (audio_active) {
             vTaskDelayUntil(&last_wake, kPeriodTicks);
             continue;
@@ -160,9 +166,9 @@ void servo_task_entry(void* arg)
 
         // Clamp commanded angles to the configured motion range so callers
         // (demo, conversation, future UI) all stay within the per-device limits.
-        const float yaw_deg = clamp_deg(args.state->target_yaw_deg.load(std::memory_order_relaxed),
+        const float yaw_deg = clamp_deg(args.state->servo.target_yaw_deg.load(std::memory_order_relaxed),
                                         args.limits.yaw_min_deg, args.limits.yaw_max_deg);
-        const float pitch_deg = clamp_deg(args.state->target_pitch_deg.load(std::memory_order_relaxed),
+        const float pitch_deg = clamp_deg(args.state->servo.target_pitch_deg.load(std::memory_order_relaxed),
                                           args.limits.pitch_min_deg, args.limits.pitch_max_deg);
         const std::uint16_t yaw_target = scs_servo::deg_to_raw(yaw_deg, args.limits.yaw_zero);
         const std::uint16_t pitch_target = scs_servo::deg_to_raw(pitch_deg, args.limits.pitch_zero);
@@ -170,8 +176,13 @@ void servo_task_entry(void* arg)
         // Non-zero servo_speed_override lets the demo task drive snappy
         // gestures (e.g. head shake on nadenade) without permanently raising
         // the default head-turn speed.
-        const std::uint16_t override = args.state->servo_speed_override.load(std::memory_order_relaxed);
+        const std::uint16_t override = args.state->servo.speed_override.load(std::memory_order_relaxed);
         const std::uint16_t speed = override != 0 ? override : kGoalSpeed;
+        // move_time_ms != 0 → 時間ベース goal (両軸を move_time で到達)。SCS0009 は
+        // time>0 のとき speed を無視するので speed=0 を渡す。ダンスの「移動秒数」用。
+        const std::uint16_t move_time = args.state->servo.move_time_ms.load(std::memory_order_relaxed);
+        const std::uint16_t goal_time = move_time;                 // 0 = 速度ベース
+        const std::uint16_t goal_speed = move_time != 0 ? 0 : speed;
 
         if (yaw_target != last_yaw_target || pitch_target != last_pitch_target) {
             // Engage torque just before driving.
@@ -181,20 +192,25 @@ void servo_task_entry(void* arg)
                 torque_on = true;
             }
             std::uint32_t mv = kMinHoldMs;
+            if (move_time != 0 && move_time > mv) mv = move_time;  // 時間ベースは既知
             if (yaw_target != last_yaw_target) {
-                const std::uint32_t a = (last_yaw_target == 0xFFFF)
-                                            ? kUnknownMoveMs
-                                            : move_ms(last_yaw_target, yaw_target, speed);
-                if (a > mv) mv = a;
-                (void)yaw.write_goal_position(yaw_target, kGoalTime, speed);
+                if (move_time == 0) {
+                    const std::uint32_t a = (last_yaw_target == 0xFFFF)
+                                                ? kUnknownMoveMs
+                                                : move_ms(last_yaw_target, yaw_target, speed);
+                    if (a > mv) mv = a;
+                }
+                (void)yaw.write_goal_position(yaw_target, goal_time, goal_speed);
                 last_yaw_target = yaw_target;
             }
             if (pitch_target != last_pitch_target) {
-                const std::uint32_t a = (last_pitch_target == 0xFFFF)
-                                            ? kUnknownMoveMs
-                                            : move_ms(last_pitch_target, pitch_target, speed);
-                if (a > mv) mv = a;
-                (void)pitch.write_goal_position(pitch_target, kGoalTime, speed);
+                if (move_time == 0) {
+                    const std::uint32_t a = (last_pitch_target == 0xFFFF)
+                                                ? kUnknownMoveMs
+                                                : move_ms(last_pitch_target, pitch_target, speed);
+                    if (a > mv) mv = a;
+                }
+                (void)pitch.write_goal_position(pitch_target, goal_time, goal_speed);
                 last_pitch_target = pitch_target;
             }
             release_at = now_ms() + mv + kSettleMarginMs;
@@ -213,7 +229,14 @@ void servo_task_entry(void* arg)
 
 void start_servo_task(ServoTaskArgs& args)
 {
-    xTaskCreatePinnedToCore(servo_task_entry, "servo", 8192, &args, 4, nullptr, 0);
+    // Stack in PSRAM: this task only drives UART1 (SCS bus) and reads shared
+    // state — it never calls flash / NVS / OTA APIs, which are the only
+    // things that require an internal-RAM stack. Frees 8 KiB of internal
+    // RAM (see docs: internal RAM budget on CoreS3 is the TLS bottleneck).
+    if (xTaskCreatePinnedToCoreWithCaps(servo_task_entry, "servo", 8192, &args, 4, nullptr, 0,
+                                        stackchan::kNoFlashTaskStackCaps) != pdPASS) {
+        ESP_LOGE(kTag, "xTaskCreate(servo) failed");
+    }
 }
 
 } // namespace stackchan::app

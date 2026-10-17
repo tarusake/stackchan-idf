@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include "wifi_config_service/mcp_events.hpp"
 
 #include <array>
@@ -81,6 +82,10 @@ const char* conv_status_name(int s)
     case 5: return "yielded";
     case 6: return "reconnecting";
     case 7: return "error";
+    case 8: return "user_speaking";
+    case 9: return "thinking";
+    case 10: return "tool_running";
+    case 11: return "agent_waiting";
     default: return "unknown";
     }
 }
@@ -88,7 +93,7 @@ const char* conv_status_name(int s)
 void monitor_task_entry(void* /*arg*/)
 {
     if (g_conv_getter == nullptr) {
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     int last = g_conv_getter();
@@ -212,12 +217,19 @@ void start(ConvStatusGetter getter)
         return;
     }
     if (getter != nullptr) {
-        // 3 KiB. The monitor task itself only does atomic reads + a tiny
-        // snprintf + xQueueSend, but the publish path drops into the
-        // logging subsystem (and any future telemetry) which eats stack
-        // unpredictably. 2 KiB tipped mcp_boot into overflow at boot.
-        xTaskCreatePinnedToCore(monitor_task_entry, "mcp-evt-mon", 3072, nullptr,
-                                tskIDLE_PRIORITY + 1, nullptr, 0);
+        // 4 KiB. The task body is tiny (atomic load + snprintf + publish),
+        // but the publish path uses a 264 B Frame on stack + snprintf's
+        // vfprintf (~500 B newlib). 3 KiB blew up during GC0308 camera init
+        // (~38 s) when an I2C-driven ISR landed on top of a state-change
+        // publish — the IRQ frame + interrupted vfprintf together breached
+        // the canary. 2 KiB had already been ruled out at boot.
+        // PSRAM stack: it only polls shared state and posts SSE events (no
+        // flash / NVS access), so it need not occupy internal RAM.
+        if (xTaskCreatePinnedToCoreWithCaps(monitor_task_entry, "mcp-evt-mon", 4096, nullptr,
+                                            tskIDLE_PRIORITY + 1, nullptr, 0,
+                                            stackchan::kNoFlashTaskStackCaps) != pdPASS) {
+            ESP_LOGE(kTag, "xTaskCreate(mcp-evt-mon) failed");
+        }
     }
 }
 
@@ -253,6 +265,16 @@ void publish_touch_stroke(std::string_view direction)
                                 static_cast<int>(direction.size()), direction.data());
     if (n > 0) {
         publish("touch", std::string_view{payload, static_cast<std::size_t>(n)});
+    }
+}
+
+void publish_proximity(bool near, std::uint16_t raw)
+{
+    char payload[48];
+    const int n = std::snprintf(payload, sizeof(payload), "\"near\":%s,\"raw\":%u",
+                                near ? "true" : "false", static_cast<unsigned>(raw));
+    if (n > 0) {
+        publish("proximity", std::string_view{payload, static_cast<std::size_t>(n)});
     }
 }
 

@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include <M5Unified.h>
@@ -21,14 +23,12 @@
 #include <nvs_flash.h>
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
+#include <cJSON.h>
 
-#include "atom_status.hpp"
 #if CONFIG_STACKCHAN_AUDIO_STREAM_ENABLED
 #include "audio_stream_sink.hpp"
 #endif
-#include "avatar/expression.hpp"
 #include "avatar_vm/storage.hpp"
-#include "battery.hpp"
 #include "board/audio_module_es8388.hpp"
 #include "board/board.hpp"
 #include "board/si12t_touch.hpp"
@@ -39,20 +39,35 @@
 #if CONFIG_STACKCHAN_CONVERSATION_ENABLED
 #include "conversation_task.hpp"
 #endif
+#include "camera_service.hpp"
+#include "demo_loop.hpp"
 #include "device_ui.hpp"
 #include "diag.hpp"
+#include <crash_report/crash_report.hpp>
 #include "i2c_dump.hpp"
 #include "led_task.hpp"
-#include "lt_timer.hpp"
 #include "mic_lip_sync_task.hpp"
 #include "nfc_task.hpp"
+#include "asr_probe.hpp"
+#include <flash_layout/flash_layout.hpp>
+#include <config_service/ota.hpp>
+#include <wifi_config_service/release_ota.hpp>
 #include "qr_task.hpp"
 #include "render_task.hpp"
+#include "dance.hpp"
+#include "dance_poc.hpp"
+#include "espnow_poc/espnow_poc.hpp"
+#include "espnow_remote/espnow_remote.hpp"
+#include "screens.hpp"
 #include "servo_limits.hpp"
 #include "servo_task.hpp"
+#include "settings_sinks.hpp"
 #include "shared_state.hpp"
 #include "speech.hpp"
-#include "utf8.hpp"
+#include "voice_db.hpp"
+#include "hmm_voice.hpp"
+#include "sano_weights.hpp"
+#include "sano_bench.hpp"
 #if CONFIG_STACKCHAN_WIFI_AUDIO_ENABLED
 #include "wifi_audio.hpp"
 #endif
@@ -84,191 +99,21 @@ stackchan::app::ServoTaskArgs* g_servo_args = nullptr;
 stackchan::app::ConversationTaskArgs* g_conversation_args = nullptr;
 #endif
 stackchan::app::LedTaskArgs* g_led_args = nullptr;
-stackchan::board::Si12tTouch* g_touch = nullptr;
-// Global Board accessor — only used from demo_loop for things that don't
-// fit into the existing args (e.g. Board::vibrate() haptic pulses on
-// StopWatch). Set once after Board::begin() before any task starts.
-stackchan::board::Board* g_board = nullptr;
 
-// Live face-config sink: invoked from the BLE host task on each FaceConfig
-// WRITE. Just stashes the raw JSON in SharedState (cheap, host-task-safe); the
-// render task parses + applies it. config_service guarantees g_state is set
-// before BLE comes online (see boot order in app_main).
-void on_face_config(std::string_view json)
+// LT timekeeper snapshot for HTTP GET /api/lt/status. Plain atomics read —
+// safe from the httpd task; the timer itself stays owned by demo_loop.
+stackchan::config::LtStateView lt_state_view()
 {
-    if (g_state != nullptr) {
-        g_state->set_face_config(json);
-    }
+    stackchan::config::LtStateView v;
+    if (g_state == nullptr) return v;
+    v.active = g_state->lt.active.load(std::memory_order_relaxed);
+    v.remaining_s = g_state->lt.remaining_s.load(std::memory_order_relaxed);
+    v.total_s = g_state->lt.total_s.load(std::memory_order_relaxed);
+    return v;
 }
 
-// Range-mode sink + live-positions getter shared by BLE and Wi-Fi services.
-// Sink mutates SharedState; the servo task picks up the flag on its next
-// iteration and disables/enables torque accordingly.
-void on_servo_range_mode(bool on)
-{
-    if (g_state != nullptr) {
-        g_state->servo_range_mode.store(on, std::memory_order_relaxed);
-    }
-}
-stackchan::config::ServoPositionsView servo_positions()
-{
-    if (g_state == nullptr) return {-1, -1};
-    return {g_state->servo_yaw_raw.load(std::memory_order_relaxed),
-            g_state->servo_pitch_raw.load(std::memory_order_relaxed)};
-}
 
-// LED state pulled live out of SharedState atomics. Used by both BLE chr 0x20
-// READ and HTTP `GET /api/led-state`.
-stackchan::config::LedState read_led_state()
-{
-    stackchan::config::LedState s{};
-    if (g_state == nullptr) return s;
-    const std::uint32_t color = g_state->led_color.load(std::memory_order_relaxed);
-    s.mode = g_state->led_mode.load(std::memory_order_relaxed);
-    s.r = static_cast<std::uint8_t>((color >> 16) & 0xFF);
-    s.g = static_cast<std::uint8_t>((color >>  8) & 0xFF);
-    s.b = static_cast<std::uint8_t>( color        & 0xFF);
-    s.brightness = g_state->led_brightness.load(std::memory_order_relaxed);
-    s.gradient_period_ds = g_state->led_gradient_period_ds.load(std::memory_order_relaxed);
-    return s;
-}
 
-// Apply a patch onto SharedState. led_color packs the three components into a
-// single u32 so the load above stays lock-free; we read-modify-write here
-// since at most one writer (BLE host task or HTTP worker) is touching it.
-void apply_led_patch(const stackchan::config::LedStatePatch& p)
-{
-    if (g_state == nullptr) return;
-    if (p.mode) {
-        const std::uint8_t m = *p.mode;
-        // Clamp invalid modes to "off" rather than ignoring — easier to debug
-        // a typo from a client than a silently-dropped value.
-        g_state->led_mode.store(m <= 3 ? m : 0, std::memory_order_relaxed);
-    }
-    if (p.r || p.g || p.b) {
-        std::uint32_t cur = g_state->led_color.load(std::memory_order_relaxed);
-        std::uint8_t cr = static_cast<std::uint8_t>((cur >> 16) & 0xFF);
-        std::uint8_t cg = static_cast<std::uint8_t>((cur >>  8) & 0xFF);
-        std::uint8_t cb = static_cast<std::uint8_t>( cur        & 0xFF);
-        if (p.r) cr = *p.r;
-        if (p.g) cg = *p.g;
-        if (p.b) cb = *p.b;
-        g_state->led_color.store((static_cast<std::uint32_t>(cr) << 16) |
-                                 (static_cast<std::uint32_t>(cg) <<  8) |
-                                 static_cast<std::uint32_t>(cb),
-                                 std::memory_order_relaxed);
-    }
-    if (p.brightness) {
-        g_state->led_brightness.store(*p.brightness, std::memory_order_relaxed);
-    }
-    if (p.gradient_period_ds) {
-        // Clamp 0 → 1 so the divisor in led_task never hits zero. The wire
-        // protocol accepts the full u8 range; we just refuse the one
-        // pathological value here rather than sprinkle clamps on every read.
-        const std::uint8_t v = *p.gradient_period_ds == 0 ? 1 : *p.gradient_period_ds;
-        g_state->led_gradient_period_ds.store(v, std::memory_order_relaxed);
-    }
-    // Persist immediately so a reboot replays the same look. The settings
-    // UI debounces writes ~150 ms so we don't write to NVS faster than the
-    // user can drag a slider; HTTP clients posting in a loop are on their
-    // own (no debounce here).
-    const std::uint8_t mode = g_state->led_mode.load(std::memory_order_relaxed);
-    const std::uint32_t color = g_state->led_color.load(std::memory_order_relaxed);
-    const std::uint8_t bright = g_state->led_brightness.load(std::memory_order_relaxed);
-    const std::uint8_t period_ds = g_state->led_gradient_period_ds.load(std::memory_order_relaxed);
-    (void)stackchan::config::store::save_led_state(mode, color, bright, period_ds);
-}
-
-// Mic lip-sync calibration — read live atomic values for BLE chr 0x23 / HTTP
-// GET /api/mic-lip-gain. Falls back to 100 (= 1.0x) on any 0 read so a stray
-// uninitialised slot can't drive the mic task into divide-by-zero.
-stackchan::config::MicLipGain read_mic_lip_gain()
-{
-    stackchan::config::MicLipGain g{100, 100};
-    if (g_state == nullptr) return g;
-    const std::uint16_t in_pct = g_state->mic_lip_input_gain_pct.load(std::memory_order_relaxed);
-    const std::uint16_t out_pct = g_state->mic_lip_output_gain_pct.load(std::memory_order_relaxed);
-    g.input_pct = in_pct ? in_pct : 100;
-    g.output_pct = out_pct ? out_pct : 100;
-    return g;
-}
-
-// Mic lip-sync calibration sink. Clamps to 10..1000 % to keep the math sane,
-// writes the atomics for live apply, then persists via single-writer
-// save_mic_lip_gain so the values survive reboot.
-void apply_mic_lip_gain(const stackchan::config::MicLipGain& g)
-{
-    if (g_state == nullptr) return;
-    auto clamp = [](std::uint16_t v) -> std::uint16_t {
-        if (v < 10) return 10;
-        if (v > 1000) return 1000;
-        return v;
-    };
-    const std::uint16_t in_pct  = clamp(g.input_pct);
-    const std::uint16_t out_pct = clamp(g.output_pct);
-    g_state->mic_lip_input_gain_pct.store(in_pct, std::memory_order_relaxed);
-    g_state->mic_lip_output_gain_pct.store(out_pct, std::memory_order_relaxed);
-    (void)stackchan::config::store::save_mic_lip_gain(in_pct, out_pct);
-}
-
-// Render the last-turn audio metrics as JSON for BLE chr 0x1f + HTTP
-// `GET /api/metrics/audio`. Same getter is wired to both transports so
-// clients see the same payload regardless of how they connect. Returns
-// "{}" before the first turn finishes.
-std::string audio_metrics_json()
-{
-    if (g_state == nullptr) return "{}";
-    const auto m = g_state->snapshot_audio_metrics();
-    if (m.turn_at_ms == 0) return "{}";
-    char buf[640];
-    std::snprintf(
-        buf, sizeof(buf),
-        "{"
-        "\"turn_at_ms\":%u,"
-        "\"chunks\":%u,"
-        "\"speaker_sample_rate\":%u,"
-        "\"played_sps\":%.1f,"
-        "\"recv_lag_us\":{\"avg\":%.0f,\"min\":%.0f,\"max\":%.0f},"
-        "\"recv_to_queued_ms\":{\"avg\":%.1f,\"min\":%.1f,\"max\":%.1f},"
-        "\"spk_queue\":{\"avg\":%.2f,\"min\":%.0f,\"max\":%.0f},"
-        "\"pcm_lag_samples\":{\"avg\":%.0f,\"max\":%.0f}"
-        "}",
-        static_cast<unsigned>(m.turn_at_ms),
-        static_cast<unsigned>(m.chunk_count),
-        static_cast<unsigned>(m.speaker_sample_rate),
-        static_cast<double>(m.played_sps),
-        static_cast<double>(m.recv_lag_us_avg),
-        static_cast<double>(m.recv_lag_us_min),
-        static_cast<double>(m.recv_lag_us_max),
-        static_cast<double>(m.recv_to_queued_ms_avg),
-        static_cast<double>(m.recv_to_queued_ms_min),
-        static_cast<double>(m.recv_to_queued_ms_max),
-        static_cast<double>(m.spk_queue_avg),
-        static_cast<double>(m.spk_queue_min),
-        static_cast<double>(m.spk_queue_max),
-        static_cast<double>(m.pcm_lag_samples_avg),
-        static_cast<double>(m.pcm_lag_samples_max));
-    return std::string{buf};
-}
-
-// Live-apply an avatar face bytecode upload that just landed via HTTP
-// (`POST /api/avatar-dsl`) or BLE chr 0x21 (commit op). Both transports
-// persist to NVS before calling this — we only update the SharedState slot
-// that the render task polls (data=nullptr / len=0 means "revert to the
-// firmware-embedded default"). Returns true unconditionally for now; the
-// SharedState slot can't fail. Captured as a function pointer so it can be
-// passed to both `config::set_avatar_bytecode_sink` (BLE) and
-// `wifi_config::set_avatar_bytecode_sink` (HTTP, accepts std::function).
-bool apply_avatar_bytecode(const std::uint8_t* data, std::size_t len)
-{
-    if (g_state == nullptr) return false;
-    if (data == nullptr || len == 0) {
-        g_state->clear_face_bytecode();
-    } else {
-        g_state->set_face_bytecode({data, len});
-    }
-    return true;
-}
 
 // CoreS3 mic + speaker share I2S_NUM_1, so we have to hand the bus around
 // explicitly. Records `seconds` of audio at 16 kHz then plays it straight
@@ -306,460 +151,6 @@ void record_and_playback(std::uint32_t seconds, const char* label)
     ESP_LOGI(kTag, "%s: done", label);
 }
 
-void demo_loop(const std::string& jtts_config_json, bool has_battery, bool is_atom_nyan, bool conversation_enabled, bool jtts_idle_enabled, const stackchan::app::ServoLimits& limits)
-{
-    using namespace stackchan;
-
-    constexpr avatar::Expression kCycle[] = {
-        avatar::Expression::Neutral, avatar::Expression::Happy, avatar::Expression::Doubt,
-        avatar::Expression::Sad,     avatar::Expression::Angry, avatar::Expression::Sleepy,
-    };
-
-    // Random head pose targets, redrawn every kPoseMinMs..kPoseMaxMs. The
-    // ranges come from the per-device ServoLimits so the demo respects the
-    // configured motion (servo_task also clamps defensively).
-    const float kYawMinDeg = static_cast<float>(limits.yaw_min_deg);
-    const float kYawMaxDeg = static_cast<float>(limits.yaw_max_deg);
-    const float kPitchMinDeg = static_cast<float>(limits.pitch_min_deg);
-    const float kPitchMaxDeg = static_cast<float>(limits.pitch_max_deg);
-    constexpr std::uint32_t kPoseMinMs = 10000;
-    constexpr std::uint32_t kPoseMaxMs = 20000;
-    constexpr std::uint32_t kExpressionPeriodMs = 5000;
-    constexpr std::uint32_t kSpeechMinMs = 6000;
-    constexpr std::uint32_t kSpeechMaxMs = 12000;
-
-    static app::Speech speech;
-    speech.configure(jtts_config_json);
-
-    // LT timekeeper — ticked every loop iteration; speaks through the same
-    // Speech instance (so the avatar's mouth moves) and publishes state for
-    // the on-device LT tab. configure() is fed later from NVS (Phase 4).
-    static app::LtTimer lt_timer;
-
-    auto rand_in = [](float low, float high) {
-        const float u = static_cast<float>(esp_random()) / static_cast<float>(UINT32_MAX);
-        return low + (high - low) * u;
-    };
-    auto rand_range_ms = [](std::uint32_t low, std::uint32_t high) {
-        return low + (esp_random() % (high - low + 1));
-    };
-
-    std::size_t expression_index = 0;
-    std::uint32_t next_expression_ms = 0;
-    std::uint32_t next_pose_ms = 0;
-    std::uint32_t next_speech_ms = 2000; // first babble shortly after boot
-
-    // Base-board battery monitor (INA226 on the internal I2C bus). Read here —
-    // the only task that touches m5::In_I2C — and published to SharedState +
-    // the BLE / Wi-Fi services. Only the M5 base has the INA226; on boards
-    // without it (Takao) skip entirely, leaving battery_* = -1 ("—" everywhere).
-    constexpr std::uint32_t kBatteryPeriodMs = 5000;
-    app::BatteryMonitor battery;
-    if (has_battery) {
-        battery.begin();
-    }
-    std::uint32_t next_battery_ms = 0;
-
-    // Nadenade (head-petting) detection on the top-mounted Si12T sensor.
-    //
-    // A static "is something touching?" test kept false-firing on 2.4 GHz
-    // EMI. Captured sensor traces show the real discriminator is the *onset
-    // order*: a real pet drags across the head, so each zone first reaches a
-    // firm contact (intensity 3) in spatial order — front→middle→back, or the
-    // reverse. (Untouched, the chip reads a clean 0 0 0; the zones overlap
-    // heavily mid-stroke — front=3,middle=3 ties etc. — so tracking a single
-    // "dominant" zone doesn't work; the first-hit timestamps do.)
-    //
-    // We trigger only when all three zones have hit intensity 3 within one
-    // gesture AND their first-hit times are monotonic across the head, with
-    // the two ends hit in *different* samples so a single uniform RFI spike
-    // (all three at once) can't qualify.
-    //   - kStrokePeakIntensity: a zone counts as "hit" at this intensity (3).
-    //   - kStrokeGapMs: an all-quiet stretch this long ends the gesture.
-    constexpr std::uint8_t kStrokePeakIntensity = 3;
-    constexpr std::uint32_t kStrokeGapMs = 600;
-    constexpr std::uint32_t kNadenadeCooldownMs = 4000;
-    constexpr bool kNadenadeEnabled = false;
-    std::array<std::uint32_t, 3> stroke_hit_ms{0, 0, 0}; // first-hit-3 time per zone (0 = not yet)
-    std::uint32_t stroke_active_ms = 0;   // last time any zone was non-zero
-    std::uint32_t next_nadenade_ms = 0;   // earliest time we'll trigger again
-
-    // Set true by the (render-task) completion callback so demo_loop knows
-    // the previous balloon finished. Atomics keep it thread-safe.
-    static std::atomic<bool> balloon_in_flight{false};
-
-    // Wi-Fi state edge detection: while disconnected we pin a persistent
-    // "Wi-Fi: 切断中" balloon and suppress babble; when it reconnects we
-    // clear the balloon so normal demo behaviour resumes.
-    bool wifi_warning_active = false;
-
-    // BMI270 shake → randomized expression. Cheap to poll (one I2C read);
-    // the cooldown keeps a single jerk from cascading into rapid-fire
-    // changes. Magnitude threshold is in g-units after subtracting 1 g of
-    // gravity, so it ignores normal handheld motion and only fires on
-    // deliberate flicks of the wrist. Available on any board M5Unified
-    // configured an IMU for (StopWatch's BMI270 in this scope; harmless
-    // no-op on CoreS3 where the IMU isn't initialised — getAccel returns
-    // false and we skip).
-    constexpr float kShakeThresholdG = 1.6f;       // |a| ≥ 1.6 g (≈ 0.6 g jerk)
-    constexpr std::uint32_t kShakeCooldownMs = 800;
-    std::uint32_t next_shake_ms = 0;
-
-    for (;;) {
-        // Drive M5.update() so M5.Touch / M5.BtnPWR latch their state machines.
-        M5.update();
-
-        const std::uint32_t now_ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
-
-        // IMU shake → cycle to a random expression. Runs before the
-        // touch/UI block so a shake during conv idle interrupts the
-        // expression rotation immediately (no wait for the 5 s timer).
-        // A brief haptic confirms the shake actually registered (handy
-        // when the user can't see the avatar on a wrist-worn device).
-        if (now_ms >= next_shake_ms) {
-            float ax = 0, ay = 0, az = 0;
-            if (M5.Imu.getAccel(&ax, &ay, &az)) {
-                const float mag = std::sqrt(ax * ax + ay * ay + az * az);
-                if (mag >= kShakeThresholdG) {
-                    next_shake_ms = now_ms + kShakeCooldownMs;
-                    const int cur = g_state->expression.load(std::memory_order_relaxed);
-                    int next = cur;
-                    for (int i = 0; i < 4 && next == cur; ++i) {
-                        next = static_cast<int>(esp_random() % 6);
-                    }
-                    g_state->expression.store(next, std::memory_order_relaxed);
-                    ESP_LOGI(kTag, "shake |a|=%.2fg → expression %d", mag, next);
-                    if (g_board != nullptr) (void)g_board->vibrate(60);
-                }
-            }
-        }
-        // BtnB (StopWatch Blue / G1) — manual expression cycle with haptic
-        // confirmation. wasPressed() is false on boards without BtnB so the
-        // check is harmless universally.
-        if (M5.BtnB.wasPressed()) {
-            const int cur = g_state->expression.load(std::memory_order_relaxed);
-            g_state->expression.store((cur + 1) % 6, std::memory_order_relaxed);
-            if (g_board != nullptr) (void)g_board->vibrate(30);
-        }
-        // BtnA on StopWatch (= Yellow / G2) — toggle the device_ui open/close.
-        // The corner tap-to-open hot zone on a round AMOLED is awkward to hit
-        // (corners are within the visible circle but at the edge of the touch
-        // pad), so a physical button is a more reliable opener. On other
-        // boards BtnA either has no role (CoreS3 uses touch only) or is
-        // already claimed by atom_status::poll_button (AtomS3R / AtomS3 →
-        // is_atom_nyan branch above, which doesn't reach this path).
-        if (g_board != nullptr &&
-            g_board->kind() == stackchan::board::BoardKind::StopWatch &&
-            M5.BtnA.wasPressed()) {
-            app::ui::toggle();
-            (void)g_board->vibrate(20);
-        }
-
-        // LT timekeeper: re-configure when BLE/HTTP (or the boot seed) pushed
-        // a new config JSON, then consume UI commands / update the countdown /
-        // announce the 1-minute warning + overtime through speech + balloon.
-        static std::uint32_t lt_cfg_seen = 0;
-        if (const std::uint32_t v = g_state->lt_config_version(); v != lt_cfg_seen) {
-            lt_cfg_seen = v;
-            lt_timer.configure(g_state->snapshot_lt_config(), g_state);
-        }
-        lt_timer.tick(*g_state, speech, now_ms);
-
-        // Battery: sample the INA226 every few seconds and fan the result out to
-        // the device UI (SharedState) + the BLE / Wi-Fi settings services.
-        if (has_battery && now_ms >= next_battery_ms) {
-            next_battery_ms = now_ms + kBatteryPeriodMs;
-            if (auto r = battery.read()) {
-                const int mv = static_cast<int>(r->voltage * 1000.0f + 0.5f);
-                const int ma = static_cast<int>(r->current * 1000.0f + (r->current >= 0 ? 0.5f : -0.5f));
-                const int pct = app::battery_percent_from_voltage(r->voltage);
-                g_state->battery_mv.store(static_cast<std::int16_t>(mv), std::memory_order_relaxed);
-                g_state->battery_ma.store(static_cast<std::int16_t>(ma), std::memory_order_relaxed);
-                g_state->battery_pct.store(static_cast<std::int8_t>(pct), std::memory_order_relaxed);
-                config::notify_battery(mv, ma, pct);
-                wifi_config::set_battery(mv, ma, pct);
-            }
-        }
-
-        // LCD touch (M5.Touch — the screen's capacitive touch, distinct from
-        // the Si12T head sensor) drives the on-device UI. Forward every press
-        // to the UI module, which hit-tests it against the current page.
-        // Handled before the conversation/audio early-returns so the UI opens
-        // in every mode.
-        if (is_atom_nyan) {
-            // AtomS3R: no LCD touch, single USER_BUT toggles the status overlay.
-            app::atom_status::poll_button();
-        } else {
-            const auto td = M5.Touch.getDetail();
-            if (td.wasPressed()) {
-                const bool ui_before = app::ui::active();
-                app::ui::handle_tap(td.x, td.y);
-                // A tap that didn't open/use the on-device UI, while the
-                // assistant is mid-reply, is a barge-in request: voice input is
-                // paused for the whole turn, so the screen tap is how the user
-                // interrupts. The conversation task consumes this during
-                // playback.
-                if (!ui_before && !app::ui::active() &&
-                    g_state->barge_in_enabled.load(std::memory_order_relaxed) &&
-                    g_state->conversation_active.load(std::memory_order_relaxed) &&
-                    !g_state->conversation_idle.load(std::memory_order_relaxed)) {
-                    g_state->barge_in_request.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            // StopWatch: while the user keeps a finger pressed in the
-            // outer ring of the 466×466 round panel, bias the avatar's
-            // gaze toward the touch point — the eyes follow the finger
-            // as it slides around the rim. Center / device-UI region
-            // taps are unaffected. saccade keeps running in parallel
-            // (the VM sums saccade + gaze_target), so the eyes wander
-            // naturally around the commanded direction rather than
-            // locking dead-stop. Released → reset to (0, 0) and the
-            // saccade-only behaviour resumes.
-            if (g_board != nullptr && g_board->kind() == stackchan::board::BoardKind::StopWatch) {
-                constexpr float kCenter = 233.0f;          // 466 / 2
-                constexpr float kOuterR = 233.0f;          // panel edge
-                constexpr float kInnerR = 180.0f;          // ring inner edge
-                constexpr float kGazeGain = 5.0f;          // DSL multiplier
-                                                            // is *3 → 15 px peak
-                bool follow_active = false;
-                if (td.isPressed() && !app::ui::active()) {
-                    const float dx = static_cast<float>(td.x) - kCenter;
-                    const float dy = static_cast<float>(td.y) - kCenter;
-                    const float r  = std::sqrt(dx * dx + dy * dy);
-                    if (r >= kInnerR && r <= kOuterR) {
-                        // Normalise direction onto the unit circle, then
-                        // amplify by kGazeGain so the offset is visible
-                        // through the VM's gaze * 3 multiplier.
-                        const float inv = 1.0f / r;
-                        g_state->gaze_target_h.store(dx * inv * kGazeGain,
-                                                     std::memory_order_relaxed);
-                        g_state->gaze_target_v.store(dy * inv * kGazeGain,
-                                                     std::memory_order_relaxed);
-                        follow_active = true;
-                    }
-                }
-                if (!follow_active) {
-                    g_state->gaze_target_h.store(0.0f, std::memory_order_relaxed);
-                    g_state->gaze_target_v.store(0.0f, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        const bool conv_active = g_state->conversation_active.load(std::memory_order_relaxed);
-        const bool conv_idle = g_state->conversation_idle.load(std::memory_order_relaxed);
-        const bool audio_streaming = g_state->audio_stream_active.load(std::memory_order_relaxed);
-
-        // While a BLE audio stream is playing, the streamer owns the speaker
-        // and drives mouth_open itself. Stand down completely — stop any
-        // in-flight babble (its playRaw would fight the stream on the I2S
-        // bus) and don't touch mouth_open.
-        if (audio_streaming) {
-            if (speech.is_speaking()) speech.stop();
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-
-        // Idle behaviours (random head poses, nadenade) run when there is no
-        // conversation OR the conversation is idly listening. The full demo
-        // (mouth-sync, Wi-Fi balloon, babble, expression cycle) runs only when
-        // there is no conversation at all — otherwise it would fight the
-        // conversation task for the avatar and the I2S bus.
-        const bool allow_idle_demo = !conv_active || conv_idle;
-        const bool allow_full_demo = !conv_active;
-
-        // While the conversation is thinking / speaking it owns the avatar —
-        // stand down completely.
-        if (!allow_idle_demo) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-
-        if (allow_full_demo && speech.is_speaking()) {
-            g_state->mouth_open.store(speech.current_mouth_open(), std::memory_order_relaxed);
-        }
-
-        if (allow_full_demo && !speech.is_speaking()) {
-            std::string nfc_reading;
-            if (g_state->take_nfc_speech(nfc_reading)) {
-                if (!speech.say(app::decode_utf8(nfc_reading))) {
-                    ESP_LOGW(kTag, "nfc speech synthesis failed: %s", nfc_reading.c_str());
-                } else {
-                    next_speech_ms = now_ms + rand_range_ms(kSpeechMinMs, kSpeechMaxMs);
-                }
-            }
-        }
-
-        if (allow_full_demo) {
-            // When idle jtts babble is enabled, drive the mouth from the
-            // speech envelope and run the Wi-Fi check + random babble. When
-            // disabled, demo_loop becomes a no-op on the mouth so the mic
-            // lip-sync task (main/mic_lip_sync_task.cpp), if active, owns
-            // `mouth_open` without us overwriting it with 0 every tick.
-            if (jtts_idle_enabled) {
-                // Mouth opens with the current speech envelope; closed while silent.
-                g_state->mouth_open.store(speech.current_mouth_open(), std::memory_order_relaxed);
-
-                // The "Wi-Fi: 切断中" balloon and the babble suppression below only
-                // make sense when the assistant actually needs the network — i.e.
-                // when the conversation backend (OpenAI / Gemini / XiaoZhi) is on.
-                // With conversation disabled the demo is fully self-contained
-                // (local jtts babble), so we ignore Wi-Fi state entirely and let
-                // the idle behaviour run from boot without waiting for an AP.
-                const bool wifi_ok = !conversation_enabled || app::wifi_is_connected();
-                if (!wifi_ok && !wifi_warning_active) {
-                    speech.stop();
-                    // hold_ms = UINT32_MAX so the balloon stays put until we clear it.
-                    g_state->set_balloon_text("Wi-Fi: 切断中", /*hold_ms=*/UINT32_MAX);
-                    balloon_in_flight.store(false, std::memory_order_release);
-                    wifi_warning_active = true;
-                } else if (wifi_ok && wifi_warning_active) {
-                    g_state->clear_balloon();
-                    wifi_warning_active = false;
-                    next_speech_ms = now_ms + 1500;
-                }
-
-                // Kick off a new babble + balloon once the previous balloon is done
-                // (callback resets balloon_in_flight) AND audio is idle AND the
-                // random dwell time has elapsed. Suppressed while Wi-Fi is down so
-                // the disconnected balloon stays visible.
-                if (!wifi_warning_active &&
-                    now_ms >= next_speech_ms &&
-                    !speech.is_speaking() &&
-                    !balloon_in_flight.load(std::memory_order_acquire)) {
-                    // Speak a phrase and show ITS display text in the balloon —
-                    // babble() returns the display (発話内容) of the same phrase
-                    // it synthesises (発声内容), so screen and voice always match.
-                    const std::string display = speech.babble(esp_random());
-                    if (!display.empty()) {
-                        balloon_in_flight.store(true, std::memory_order_release);
-                        g_state->set_balloon_text(display, /*hold_ms=*/0, [] {
-                            balloon_in_flight.store(false, std::memory_order_release);
-                        });
-                    }
-                    next_speech_ms = now_ms + rand_range_ms(kSpeechMinMs, kSpeechMaxMs);
-                }
-            }
-        }
-
-        // Nadenade: poll the top sensor and look for a directional stroke
-        // across the three zones. On a completed stroke, run a quick happy
-        // head-wobble. The wobble blocks demo_loop's normal scheduling for
-        // ~1.4 s but the render and servo tasks keep running.
-        if (kNadenadeEnabled && g_touch != nullptr && !wifi_warning_active && now_ms >= next_nadenade_ms) {
-            const auto reading = g_touch->read();
-            const std::uint8_t f = reading.front(), mid = reading.middle(), bk = reading.back();
-            const std::uint8_t mx = std::max({f, mid, bk});
-
-            // Edge-triggered diagnostic — only log when the reading
-            // actually changes, otherwise a chip that gets stuck at
-            // `2 2 2` from RFI floods the serial port at 20 Hz.
-            static std::uint8_t last_logged[3] = {0xFF, 0xFF, 0xFF};
-            if (f != last_logged[0] || mid != last_logged[1] || bk != last_logged[2]) {
-                if (reading.any_touched() ||
-                    last_logged[0] != 0 || last_logged[1] != 0 || last_logged[2] != 0) {
-                    ESP_LOGI(kTag, "touch raw: front=%u middle=%u back=%u", f, mid, bk);
-                }
-                last_logged[0] = f;
-                last_logged[1] = mid;
-                last_logged[2] = bk;
-            }
-
-            // End (and clear) the gesture once the head's been all-quiet for
-            // longer than the inter-zone gap.
-            if (now_ms - stroke_active_ms > kStrokeGapMs) {
-                stroke_hit_ms = {0, 0, 0};
-            }
-            if (mx > 0) stroke_active_ms = now_ms;
-
-            // Record the first time each zone reaches a firm contact in this
-            // gesture.
-            if (f   >= kStrokePeakIntensity && stroke_hit_ms[0] == 0) stroke_hit_ms[0] = now_ms;
-            if (mid >= kStrokePeakIntensity && stroke_hit_ms[1] == 0) stroke_hit_ms[1] = now_ms;
-            if (bk  >= kStrokePeakIntensity && stroke_hit_ms[2] == 0) stroke_hit_ms[2] = now_ms;
-
-            bool stroke_complete = false;
-            if (stroke_hit_ms[0] && stroke_hit_ms[1] && stroke_hit_ms[2]) {
-                // All three zones firmly touched within one gesture. Accept
-                // only a monotonic onset order across the head, with the two
-                // ends hit in different samples (so a single all-three RFI
-                // spike — equal timestamps — can't qualify).
-                const auto a = stroke_hit_ms[0], b = stroke_hit_ms[1], c = stroke_hit_ms[2];
-                const bool fwd = a <= b && b <= c && a < c;   // front→middle→back
-                const bool rev = a >= b && b >= c && a > c;   // back→middle→front
-                stroke_complete = fwd || rev;
-                if (!stroke_complete) {
-                    // Hit all three but not cleanly ordered → drop so a noisy
-                    // simultaneous lift can't linger and re-qualify.
-                    stroke_hit_ms = {0, 0, 0};
-                }
-            }
-
-            if (stroke_complete) {
-                const char* direction =
-                    stroke_hit_ms[0] < stroke_hit_ms[2] ? "front_to_back" : "back_to_front";
-                ESP_LOGI(kTag, "nadenade! stroke %s (hit ms: f=%u m=%u b=%u)",
-                         direction,
-                         static_cast<unsigned>(stroke_hit_ms[0]),
-                         static_cast<unsigned>(stroke_hit_ms[1]),
-                         static_cast<unsigned>(stroke_hit_ms[2]));
-                stackchan::wifi_config::mcp_events::publish_touch_stroke(direction);
-                speech.stop();
-                const float prev_yaw = g_state->target_yaw_deg.load(std::memory_order_relaxed);
-                const int prev_expr = g_state->expression.load(std::memory_order_relaxed);
-
-                g_state->expression.store(static_cast<int>(avatar::Expression::Happy),
-                                          std::memory_order_relaxed);
-                g_state->servo_speed_override.store(800, std::memory_order_relaxed); // ~120°/s
-                balloon_in_flight.store(true, std::memory_order_release);
-                g_state->set_balloon_text("なでなで♡", /*hold_ms=*/2200, [] {
-                    balloon_in_flight.store(false, std::memory_order_release);
-                });
-
-                constexpr float kWobbleDeg = 8.0f;
-                constexpr std::uint32_t kHalfPeriodMs = 160;
-                for (int i = 0; i < 4; ++i) {
-                    g_state->target_yaw_deg.store(-kWobbleDeg, std::memory_order_relaxed);
-                    vTaskDelay(pdMS_TO_TICKS(kHalfPeriodMs));
-                    g_state->target_yaw_deg.store(+kWobbleDeg, std::memory_order_relaxed);
-                    vTaskDelay(pdMS_TO_TICKS(kHalfPeriodMs));
-                }
-                g_state->target_yaw_deg.store(prev_yaw, std::memory_order_relaxed);
-                vTaskDelay(pdMS_TO_TICKS(kHalfPeriodMs));
-                g_state->servo_speed_override.store(0, std::memory_order_relaxed);
-                g_state->expression.store(prev_expr, std::memory_order_relaxed);
-
-                stroke_hit_ms = {0, 0, 0};
-                stroke_active_ms = 0;
-                const std::uint32_t after_ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
-                next_nadenade_ms = after_ms + kNadenadeCooldownMs;
-                // Push back demo activity so the wobble doesn't fight a
-                // freshly-scheduled random pose / babble.
-                next_speech_ms = after_ms + 1500;
-                next_pose_ms = std::max(next_pose_ms, after_ms + 2000);
-                continue;
-            }
-        }
-
-        // Random yaw + pitch every 10–20 s.
-        if (now_ms >= next_pose_ms) {
-            g_state->target_yaw_deg.store(rand_in(kYawMinDeg, kYawMaxDeg), std::memory_order_relaxed);
-            g_state->target_pitch_deg.store(rand_in(kPitchMinDeg, kPitchMaxDeg), std::memory_order_relaxed);
-            next_pose_ms = now_ms + rand_range_ms(kPoseMinMs, kPoseMaxMs);
-        }
-
-        // Cycle expression every 5 s — full demo only; during a conversation
-        // the model drives the expression via the set_expression tool.
-        if (allow_full_demo && now_ms >= next_expression_ms) {
-            g_state->expression.store(static_cast<int>(kCycle[expression_index]), std::memory_order_relaxed);
-            expression_index = (expression_index + 1) % (sizeof(kCycle) / sizeof(kCycle[0]));
-            next_expression_ms = now_ms + kExpressionPeriodMs;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-}
-
 } // namespace
 
 // Temporary heap monitor — periodic snapshot of internal/PSRAM free + the
@@ -790,7 +181,11 @@ void demo_loop(const std::string& jtts_config_json, bool has_battery, bool is_at
         // right-sized from measurement (guessed reductions broke boot twice).
         if (++tick % 6 == 0) {
             stackchan::app::diag_stack_hwm();
+#if CONFIG_HEAP_TASK_TRACKING
+            stackchan::app::diag_heap_per_task();
+#endif
         }
+
     }
 }
 
@@ -809,15 +204,73 @@ extern "C" void app_main()
     // number attached — register before anything else can fail.
     stackchan::app::diag_register_alloc_fail_hook();
 
-    // Confirm the running image so the bootloader doesn't roll back on the
-    // next reboot. CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y leaves freshly-OTA'd
-    // images in PENDING_VERIFY until this call promotes them to VALID. We do
-    // it unconditionally — for boot from the original factory partition it's
-    // a no-op, for boot after an OTA it locks in the new firmware.
-    esp_ota_mark_app_valid_cancel_rollback();
+    // cJSON を PSRAM から割り当てる。XiaoZhi の MCP tools/list 応答 (11 ツール分の
+    // スキーマ木 + 直列化文字列) やサーバー応答の解析が内部 RAM を一時的に 10 KiB
+    // 以上食い、直後の TLS 送信 (esp-aes の DMA 確保) が失敗して再接続ループに陥った
+    // (2026-10-16、稼働 1 h 後の再接続で毎回失敗)。cJSON の木は flash 操作中に
+    // 触られないので PSRAM で問題ない。PSRAM が尽きたときだけ内部 RAM に落とす。
+    {
+        static cJSON_Hooks hooks{
+            [](size_t sz) -> void* {
+                void* p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                return p != nullptr ? p : std::malloc(sz);
+            },
+            [](void* p) { std::free(p); },
+        };
+        cJSON_InitHooks(&hooks);
+    }
 
-    xTaskCreatePinnedToCore(heap_monitor_task, "heap_mon", 3072, nullptr, 1, nullptr, 1);
+    // ADR-001: 拡張パーティションテーブルを読み、storage / voice / model / main を
+    // esp_partition に登録する。storage を触る前、かつ esp_ota_get_running_partition()
+    // より前に呼ぶ。旧レイアウト (exttab 無し) なら従来どおり標準テーブルだけで動く。
+    static bool s_adr_layout = false;
+    if (auto fl = stackchan::flash_layout::init(); fl) {
+        s_adr_layout = true;
+        ESP_LOGI(kTag, "ADR-001 layout: exttab gen=%lu entries=%u",
+                 static_cast<unsigned long>(fl->generation), fl->entry_count);
+        // coredump 子領域が登録されたので espcoredump を再初期化し、前回の
+        // クラッシュがあれば要約 (タスク名 / PC / 原因 / バックトレース) を出す。
+        stackchan::crash_report::init();
+        stackchan::crash_report::log_boot_summary();
+        // Main は自分ではイメージを受信しない。BLE / HTTP の OTA begin と
+        // release-fetch はどちらも Recovery へ引き継ぐ。
+        stackchan::wifi_config::release_ota::set_handoff_to_recovery(true);
+        stackchan::config::ota::set_handoff_hook([]() -> bool {
+            auto r = stackchan::flash_layout::request_recovery("");
+            if (!r) {
+                ESP_LOGE(kTag, "request_recovery: %s", stackchan::flash_layout::error_name(r.error()));
+                return false;
+            }
+            static esp_timer_handle_t t = nullptr;
+            if (t == nullptr) {
+                esp_timer_create_args_t a{};
+                a.callback = [](void*) { esp_restart(); };
+                a.name = "rcv_handoff";
+                esp_timer_create(&a, &t);
+            }
+            esp_timer_start_once(t, 1'000'000);
+            return true;
+        });
+    } else {
+        ESP_LOGI(kTag, "legacy partition layout (%s)", stackchan::flash_layout::error_name(fl.error()));
+    }
+#if CONFIG_STACKCHAN_SANO_BENCH
+    // 技術検証: BLE / Wi-Fi より前に内部 RAM を最大限使って sanoTTS を測る。
+    stackchan::app::sano_bench::run();
+#endif
 
+    // NOTE: with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y a freshly-OTA'd image
+    // boots in ESP_OTA_IMG_PENDING_VERIFY and must be promoted to VALID or the
+    // bootloader rolls it back on the next reset. We deliberately do NOT mark
+    // it here — that would defeat the rollback by validating before we know the
+    // core came up. The promotion happens after core init completes; see the
+    // ESP_OTA_IMG_PENDING_VERIFY self-test at the "ready" point below.
+
+    // PSRAM stack: only reads heap stats and logs — no flash access.
+    xTaskCreatePinnedToCoreWithCaps(heap_monitor_task, "heap_mon", 3072, nullptr, 1, nullptr, 1,
+                                    stackchan::kNoFlashTaskStackCaps);
+
+    stackchan::app::diag_heap("pre-board");
     auto board_result = stackchan::board::Board::begin();
     if (!board_result) {
         ESP_LOGE(kTag, "Board::begin() failed: %d", static_cast<int>(board_result.error()));
@@ -826,7 +279,10 @@ extern "C" void app_main()
         }
     }
     auto& board = *board_result;
-    g_board = &board;
+    // Static per-board traits. Runtime discoveries that cut across the board
+    // kind (the Module Audio probe below) are folded into this local copy in
+    // one place; everything downstream reads the profile, not board.kind().
+    stackchan::board::BoardProfile profile = stackchan::board::profile_for(board.kind());
 
     // Reserve the conversation task's internal-RAM speaker ring *now*, before
     // anything else has a chance to chew up DRAM. The conversation task itself
@@ -875,17 +331,10 @@ extern "C" void app_main()
     // state we created ourselves.
     stackchan::app::dump_internal_i2c_registers();
 
-    // CoreS3 Speaker and Mic share I2S_NUM_1 (BCK=GPIO34, WS=GPIO33),
-    // so the side that's done has to release the bus before the other
-    // side can install its own driver.
-
-    // M5Unified's mic/speaker I2S tasks default to priority 2 — below the
-    // render (5), conversation (5), servo (4) and WebSocket (5) tasks — so
-    // they get starved and the I2S DMA underruns: choppy playback and gappy
-    // capture (which whisper then mistranscribes). Lift them above the app
-    // tasks and give the speaker extra DMA buffering for jitter margin.
-    // NVS init + config load — needed here (earlier than the rest of the
-    // setup) so the audio_output decision below can consult cfg.
+    // NVS init + config load — moved ahead of the camera init so the ASR
+    // mode can gate the (internal/DMA-RAM-hungry) DVP camera off. ASR
+    // (esp-sr AFE + WakeNet) and the camera can't both fit in internal RAM
+    // on cores3, so in AsrLocal mode we skip the resident camera entirely.
     {
         esp_err_t nvs_err = nvs_flash_init();
         if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -894,6 +343,52 @@ extern "C" void app_main()
         }
     }
     static stackchan::config::DeviceConfig cfg = stackchan::config::load();
+
+#if defined(CONFIG_STACKCHAN_ESPNOW_POC)
+    // [ESP-NOW PoC] 通常起動をスキップし、M5Stack 公式 Stack-chan 互換の ESP-NOW
+    // 送受信だけ走らせる。固定チャネル + AP 非接続が前提なので通常 WiFi と排他。
+    // NVS 初期化済み (espnow_storage が要求)。
+    stackchan::app::espnow_poc_run();
+    ESP_LOGW(kTag, "ESP-NOW PoC mode active — normal app startup skipped");
+    for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
+
+#if defined(CONFIG_STACKCHAN_ASR_ENABLED)
+    const bool asr_mode = (cfg.operation_mode == stackchan::config::OperationMode::AsrLocal);
+#else
+    const bool asr_mode = false;
+#endif
+
+    // ESP-NOW リモコン受信モード: WiFi を固定チャネル (AP 非接続) で使うため、
+    // httpd / 会話 / wifi_audio / STA 接続待ちの各タスクを起動しない。頭部は
+    // 受信ポーズが servo 目標角へ書き込んで動かす (servo タスク自体は通常起動)。
+#if defined(CONFIG_STACKCHAN_ESPNOW_REMOTE_ENABLED)
+    const bool espnow_mode = (cfg.operation_mode == stackchan::config::OperationMode::EspNowRemote);
+    const bool espnow_sender_mode =
+        (cfg.operation_mode == stackchan::config::OperationMode::EspNowSender);
+#else
+    const bool espnow_mode = false;
+    const bool espnow_sender_mode = false;
+#endif
+    // Receiver / Sender どちらも WiFi 固定チャネル (AP 非接続) なので、STA 接続を
+    // 前提とする httpd / 会話 / wifi_audio / STA 待ちの各処理を等しくスキップする。
+    const bool espnow_any = espnow_mode || espnow_sender_mode;
+
+    // Resident camera init (M5Base only; no-op elsewhere / slim builds).
+    // Must run after the i2c dump (which uses In_I2C) and before any task
+    // that touches In_I2C starts — see camera_service::init_resident.
+    // Skipped in ASR mode (frees internal/DMA RAM for esp-sr AFE).
+    if (!asr_mode) {
+        stackchan::app::camera_service::init_resident(board);
+    } else {
+        ESP_LOGI(kTag, "camera: skipped (ASR mode owns internal RAM)");
+    }
+
+    // Cache the jtts options used by the settings-page test-speak buttons
+    // (BLE chr 0x2d + /api/jtts-say). Same JSON the demo_loop babble
+    // parses, so the test voice matches the babble voice.
+    stackchan::app::settings_sinks::set_say_options(stackchan::app::resolve_speech_options(
+        cfg.jtts_config_json, stackchan::app::Speech::kSampleRate));
 
     // Module Audio (M144, ES8388 codec): probe once at boot. With its
     // jumpers in Config B the codec listens on the M-BUS I2S; the host
@@ -923,6 +418,21 @@ extern "C" void app_main()
     // Keep the old name available so the rest of this block (still using
     // has_audio_module) reads naturally. Equivalent to effective_audio_module.
     const bool has_audio_module = effective_audio_module;
+    if (has_audio_module) {
+        // ES8388 has no amp; its LOUT1/2 jack drive is line-level. The
+        // factory CoreS3 magnification (4) assumed the internal speaker —
+        // Module Audio's TRRS load needs more digital pre-gain (8 doubles
+        // the headroom without soft-clipping the mixer), and ships at full
+        // digital scale like the other weak downstream paths.
+        profile.speaker_magnification = 8;
+        profile.speaker_base_volume = 255;
+        // Module Audio's I2S output overrides the SCS bus pads (G6 = WS,
+        // G7 = MCLK; 1-signal-per-pad GPIO matrix), so the servo bus is
+        // unusable while it is active — hard-gate everything servo-related
+        // off so the user gets a predictable "silent head" state. Picking
+        // audio_output=Internal recovers the servos.
+        profile.has_servo_bus = false;
+    }
     // Always run the MCU-side RGB diagnostic when EITHER the codec OR the
     // MCU shows up. The MCU lives at 0x33 (LED strip + buttons) and is on
     // the same M-BUS I2C as the codec but doesn't depend on it — useful for
@@ -951,26 +461,10 @@ extern "C" void app_main()
         // audio playback, which drops BLE RX throughput from ~22 KiB/s
         // to ~10 KiB/s and turns BLE audio streaming choppy.
         spk.task_pinned_core = 1;
-        // StopWatch (C152) needs a software gain bump: the M5Unified default
-        // spk_cfg.magnification = 1 leaves audio inaudibly quiet through the
-        // ES8311 → AW8737A path (R57/R58 = 200 kΩ input attenuator on the
-        // amp side eats ~-8 dB before the speaker). Other boards keep the
-        // factory magnification (CoreS3 / AtomNyan tune theirs in M5Unified
-        // per their codec / amp pair).
-        if (board.kind() == stackchan::board::BoardKind::StopWatch) {
-            spk.magnification = 16;
-        }
-        if (has_audio_module) {
-            // ES8388 has no amp; its LOUT1/2 jack drive is line-level.
-            // The factory CoreS3 magnification (4) plus AW88298's class-D
-            // gain assumed the internal speaker downstream — Module
-            // Audio's TRRS load needs more digital pre-gain to reach the
-            // same perceived loudness through a passive headphone or a
-            // typical 0.5 W powered speaker. 8 doubles the headroom
-            // without pushing every sample to full scale (which would
-            // soft-clip the M5Unified mixer when multiple sources
-            // overlap, e.g. JTTS + LT chime).
-            spk.magnification = 8;
+        // Per-board / per-path software gain (see BoardProfile + the Module
+        // Audio override above). 0 = keep M5Unified's factory value.
+        if (profile.speaker_magnification != 0) {
+            spk.magnification = profile.speaker_magnification;
         }
         // Module Audio (ES8388) uses a COMPLETELY DIFFERENT I2S pinout from
         // CoreS3's internal AW88298 / ES7210, so when the module is fitted
@@ -1043,44 +537,58 @@ extern "C" void app_main()
     // jack directly at line level, so we need full digital gain on the
     // ESP side. Otherwise the user has to crank their downstream
     // powered-speaker / headphone amp uncomfortably high.
-    const std::uint8_t spk_volume = (board.kind() == stackchan::board::BoardKind::StopWatch ||
-                                     has_audio_module)
-                                        ? 255
-                                        : 128;
-    M5.Speaker.setVolume(spk_volume);
-    for (float freq : {523.25f, 659.25f, 783.99f}) { // C5 – E5 – G5
-        M5.Speaker.tone(freq, 150);
-        vTaskDelay(pdMS_TO_TICKS(180));
-    }
-    while (M5.Speaker.isPlaying()) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    // JTTS-rate playRaw probe: synth a brief 16 kHz 440 Hz tone and push
-    // it through M5.Speaker.playRaw. JTTS babble plays at the same
-    // sample rate so this isolates "JTTS-specific failure" from
-    // "16 kHz-playRaw-specific failure" — if this probe is audible
-    // through Module Audio, the JTTS silence is downstream of sample
-    // rate / playRaw path (we'd look at speech.cpp config / mic
-    // contention instead). If this probe is also silent while the
-    // arpeggio (48 kHz tone) was audible, the codec / I2S clock chain
-    // doesn't like the 16 kHz fs.
-    {
-        constexpr std::uint32_t kProbeRate = 16'000;
-        constexpr std::size_t kProbeSamples = kProbeRate * 300 / 1000; // 300 ms
-        static std::int16_t probe_pcm[kProbeSamples];
-        constexpr float kProbeFreq = 440.0f;
-        constexpr float kTwoPi = 6.28318530718f;
-        for (std::size_t i = 0; i < kProbeSamples; ++i) {
-            probe_pcm[i] = static_cast<std::int16_t>(
-                20000.0f * std::sin(kTwoPi * kProbeFreq * static_cast<float>(i) /
-                                    static_cast<float>(kProbeRate)));
+    // Per-board factory volume (the "100%" reference for the user gain
+    // slider). StopWatch / Module Audio paths are weaker downstream so
+    // they ship at full digital scale; everything else starts at half.
+    const std::uint8_t spk_base_volume = profile.speaker_base_volume;
+    stackchan::app::settings_sinks::set_speaker_base_volume(spk_base_volume);
+    // Apply the user's gain (cfg already loaded above). 0..200 % → byte
+    // is clamped at 255 so boards already at 255 are unchanged at 100 %.
+    stackchan::app::settings_sinks::apply_speaker_volume(cfg.speaker_volume_pct);
+    // 起動音 (アルペジオ + 16 kHz playRaw プローブ) は、以前はここ (音声経路の
+    // 設定直後) で鳴らしていたが、各サブシステムの初期化が済んで安定してから
+    // (起動確認の後) に移した。内容は同じで、呼び出し位置だけが変わる。
+    // M5.Speaker は playRaw / tone で自動的に begin するので、ここで end() したまま
+    // でよい。マイク リップシンク タスクは Speaker.isPlaying() を見て譲る。
+    auto play_boot_sounds = [&cfg]() {
+        if (cfg.startup_arpeggio_enabled) {
+            for (float freq : {523.25f, 659.25f, 783.99f}) { // C5 – E5 – G5
+                M5.Speaker.tone(freq, 150);
+                vTaskDelay(pdMS_TO_TICKS(180));
+            }
+            while (M5.Speaker.isPlaying()) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+        } else {
+            ESP_LOGI(kTag, "startup arpeggio disabled");
         }
-        ESP_LOGI(kTag, "16 kHz playRaw probe (300 ms, 440 Hz)");
-        M5.Speaker.playRaw(probe_pcm, kProbeSamples, kProbeRate, /*stereo=*/false);
-        while (M5.Speaker.isPlaying()) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+        // JTTS-rate playRaw probe: synth a brief 16 kHz 440 Hz tone and push
+        // it through M5.Speaker.playRaw. JTTS babble plays at the same
+        // sample rate so this isolates "JTTS-specific failure" from
+        // "16 kHz-playRaw-specific failure" — if this probe is audible
+        // through Module Audio, the JTTS silence is downstream of sample
+        // rate / playRaw path (we'd look at speech.cpp config / mic
+        // contention instead). If this probe is also silent while the
+        // arpeggio (48 kHz tone) was audible, the codec / I2S clock chain
+        // doesn't like the 16 kHz fs.
+        {
+            constexpr std::uint32_t kProbeRate = 16'000;
+            constexpr std::size_t kProbeSamples = kProbeRate * 300 / 1000; // 300 ms
+            static std::int16_t probe_pcm[kProbeSamples];
+            constexpr float kProbeFreq = 440.0f;
+            constexpr float kTwoPi = 6.28318530718f;
+            for (std::size_t i = 0; i < kProbeSamples; ++i) {
+                probe_pcm[i] = static_cast<std::int16_t>(
+                    20000.0f * std::sin(kTwoPi * kProbeFreq * static_cast<float>(i) /
+                                        static_cast<float>(kProbeRate)));
+            }
+            ESP_LOGI(kTag, "16 kHz playRaw probe (300 ms, 440 Hz)");
+            M5.Speaker.playRaw(probe_pcm, kProbeSamples, kProbeRate, /*stereo=*/false);
+            while (M5.Speaker.isPlaying()) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
         }
-    }
+    };
     M5.Speaker.end();
     vTaskDelay(pdMS_TO_TICKS(20));
 
@@ -1093,6 +601,8 @@ extern "C" void app_main()
     // sequence (audio_stream / wifi_audio / conversation task spawn /
     // demo_loop babble decision / mic lip-sync task spawn) keeps its
     // existing shape. See config_service::OperationMode for the enum.
+    // asr_mode / cfg.operation_mode は camera gate のため早期 (NVS load 直後) に
+    // 確定済み。ここでは各モードの openai/jtts_idle を導出するだけ。
     switch (cfg.operation_mode) {
     case stackchan::config::OperationMode::Conversation:
         cfg.openai_enabled = true;
@@ -1106,11 +616,30 @@ extern "C" void app_main()
         cfg.openai_enabled = false;
         cfg.jtts_idle_enabled = false;
         break;
+    case stackchan::config::OperationMode::AsrLocal:
+        // ローカル音声 (ASR): マイクを ASR が占有するので会話も独り言も切る。
+        cfg.openai_enabled = false;
+        cfg.jtts_idle_enabled = false;
+        break;
+    case stackchan::config::OperationMode::EspNowRemote:
+        // ESP-NOW リモコン: 頭部は受信ポーズが駆動する。会話も独り言も切り、
+        // WiFi は固定チャネルにするので httpd/STA 接続は下で起動しない。
+        cfg.openai_enabled = false;
+        cfg.jtts_idle_enabled = false;
+        break;
+    case stackchan::config::OperationMode::EspNowSender:
+        // ESP-NOW 姿勢配信: 頭部はローカルのアイドル動作が駆動し、その姿勢を
+        // 配信する。会話/独り言は切り、WiFi は固定チャネル。
+        cfg.openai_enabled = false;
+        cfg.jtts_idle_enabled = false;
+        break;
     }
-    ESP_LOGI(kTag, "operation_mode=%u (conv=%d jtts_idle=%d)",
+    ESP_LOGI(kTag, "operation_mode=%u (conv=%d jtts_idle=%d asr=%d espnow=%d)",
              static_cast<unsigned>(cfg.operation_mode),
              static_cast<int>(cfg.openai_enabled),
-             static_cast<int>(cfg.jtts_idle_enabled));
+             static_cast<int>(cfg.jtts_idle_enabled),
+             static_cast<int>(asr_mode),
+             static_cast<int>(espnow_any));
 
     // SharedState + audio_stream sink must be live BEFORE config::start
     // brings the BLE GATT service online. Otherwise a client that
@@ -1119,6 +648,14 @@ extern "C" void app_main()
     // the entire audio session is silently dropped — every subsequent
     // audio_data write sees g_audio_sink == nullptr and bails.
     g_state = new stackchan::app::SharedState{};
+    stackchan::app::settings_sinks::attach_state(*g_state);
+    // Seed the speaker volume atom from NVS. apply_speaker_volume was
+    // already called before g_state existed (the boot arpeggio block,
+    // line ~1093) so M5.Speaker is already at the right level — we just
+    // need the atom mirrored so the BLE / WiFi getters and the
+    // device-UI row read the correct value when the user first opens
+    // a settings page.
+    g_state->speaker.volume_pct.store(cfg.speaker_volume_pct, std::memory_order_relaxed);
     // Seed the avatar face tuning from NVS (empty → built-in default face) and
     // register the live BLE update sink, both before config::start brings the
     // GATT service online so an early client write is applied immediately.
@@ -1128,76 +665,112 @@ extern "C" void app_main()
     if (!cfg.lt_config_json.empty()) {
         g_state->set_lt_config(cfg.lt_config_json);
     }
-    g_state->battery_gauge_enabled.store(cfg.battery_gauge_enabled, std::memory_order_relaxed);
+    g_state->battery.gauge_enabled.store(cfg.battery_gauge_enabled, std::memory_order_relaxed);
     // LED state: replay the persisted values so the strip lights up the same
     // way it did before the reboot. NVS-missing → DeviceConfig's struct
     // defaults (gradient @ ~10%) so a fresh-install device still glows.
-    g_state->led_mode.store(cfg.led_mode, std::memory_order_relaxed);
-    g_state->led_color.store(cfg.led_color, std::memory_order_relaxed);
-    g_state->led_brightness.store(cfg.led_brightness, std::memory_order_relaxed);
-    g_state->led_gradient_period_ds.store(
+    g_state->led.mode.store(cfg.led_mode, std::memory_order_relaxed);
+    g_state->led.color.store(cfg.led_color, std::memory_order_relaxed);
+    g_state->led.brightness.store(cfg.led_brightness, std::memory_order_relaxed);
+    g_state->led.gradient_period_ds.store(
         cfg.led_gradient_period_ds == 0 ? 1 : cfg.led_gradient_period_ds,
         std::memory_order_relaxed);
+    g_state->led.conv_sync_enabled.store(cfg.led_conv_sync_enabled, std::memory_order_relaxed);
+    g_state->led.conv_listen_pattern.store(cfg.led_conv_listen_pattern, std::memory_order_relaxed);
+    g_state->led.conv_listen_color.store(cfg.led_conv_listen_color, std::memory_order_relaxed);
+    g_state->led.conv_work_pattern.store(cfg.led_conv_work_pattern, std::memory_order_relaxed);
+    g_state->led.conv_work_color.store(cfg.led_conv_work_color, std::memory_order_relaxed);
+    g_state->led.conv_talk_pattern.store(cfg.led_conv_talk_pattern, std::memory_order_relaxed);
+    g_state->led.conv_talk_color.store(cfg.led_conv_talk_color, std::memory_order_relaxed);
     // Mic lip-sync calibration: seed atomics from NVS. The mic task reads
     // them every loop iteration so slider changes take effect immediately.
-    g_state->mic_lip_input_gain_pct.store(
+    g_state->mic_lip.input_gain_pct.store(
         cfg.mic_lip_input_gain_pct ? cfg.mic_lip_input_gain_pct : 100,
         std::memory_order_relaxed);
-    g_state->mic_lip_output_gain_pct.store(
+    g_state->mic_lip.output_gain_pct.store(
         cfg.mic_lip_output_gain_pct ? cfg.mic_lip_output_gain_pct : 100,
         std::memory_order_relaxed);
-    g_state->led_mouth_sync_enabled.store(cfg.led_mouth_sync_enabled,
+    g_state->led.mouth_sync_enabled.store(cfg.led_mouth_sync_enabled,
                                           std::memory_order_relaxed);
-    g_state->lip_sync_mode.store(static_cast<std::uint8_t>(cfg.lip_sync_mode),
+    g_state->led.lip_sync_mode.store(static_cast<std::uint8_t>(cfg.lip_sync_mode),
                                  std::memory_order_relaxed);
-    g_state->mic_lip_agc_enabled.store(cfg.mic_lip_agc_enabled,
+    g_state->mic_lip.agc_enabled.store(cfg.mic_lip_agc_enabled,
                                        std::memory_order_relaxed);
     g_state->barge_in_enabled.store(cfg.barge_in_enabled,
                                     std::memory_order_relaxed);
-    stackchan::config::set_face_config_sink(&on_face_config);
-    stackchan::config::set_lt_config_sink(+[](std::string_view json) {
-        if (g_state != nullptr) g_state->set_lt_config(json);
-    });
-    stackchan::config::set_servo_range_mode_sink(&on_servo_range_mode);
-    stackchan::config::set_servo_positions_getter(&servo_positions);
-    stackchan::config::set_audio_metrics_getter(&audio_metrics_json);
-    stackchan::config::set_led_state_getter(&read_led_state);
-    stackchan::config::set_led_state_sink(&apply_led_patch);
-    stackchan::config::set_mic_lip_gain_getter(&read_mic_lip_gain);
-    stackchan::config::set_mic_lip_gain_sink(&apply_mic_lip_gain);
-    // Tell the settings services which board we're on so the web UIs can hide
-    // sections that don't apply (e.g. servo config on Atom-nyan). Must happen
-    // before config::start / wifi_config setup so the first central read sees
-    // the right value.
-    stackchan::config::set_board_kind(static_cast<std::uint8_t>(board.kind()));
+    g_state->proximity.enabled.store(cfg.proximity_enabled, std::memory_order_relaxed);
+    g_state->proximity.near_threshold.store(cfg.proximity_near, std::memory_order_relaxed);
+    g_state->proximity.far_threshold.store(cfg.proximity_far, std::memory_order_relaxed);
+    g_state->proximity.hold_ms.store(cfg.proximity_hold_ms, std::memory_order_relaxed);
+    g_state->proximity.cooldown_s.store(cfg.proximity_cooldown_s, std::memory_order_relaxed);
+    g_state->proximity.available.store(board.proximity_sensor() != nullptr, std::memory_order_relaxed);
+    g_state->proximity.gain.store(cfg.proximity_gain, std::memory_order_relaxed);
+    g_state->proximity.led_freq.store(cfg.proximity_led_freq, std::memory_order_relaxed);
+    g_state->proximity.led_duty.store(cfg.proximity_led_duty, std::memory_order_relaxed);
+    g_state->proximity.led_current.store(cfg.proximity_led_current, std::memory_order_relaxed);
+    g_state->proximity.pulses.store(cfg.proximity_pulses, std::memory_order_relaxed);
+    g_state->proximity.meas_rate.store(cfg.proximity_meas_rate, std::memory_order_relaxed);
+    g_state->proximity.offset.store(cfg.proximity_offset, std::memory_order_relaxed);
+    g_state->proximity.sensor_dirty.store(true, std::memory_order_release);
+    stackchan::app::settings_sinks::register_ble_sinks(
+        static_cast<std::uint8_t>(board.kind()));
+    // BLE OtaControl {"op":"fetch","tag":...}: 機体が自分でリリースを取りに行く。
+    // ADR-001 レイアウトでは release_ota が Recovery へ引き継ぐ (bootctl + 再起動)。
+    {
+        static std::uint8_t s_board_kind = 0;
+        s_board_kind = static_cast<std::uint8_t>(board.kind());
+        stackchan::config::ota::set_fetch_hook([](const std::string& tag) -> const char* {
+            using stackchan::wifi_config::release_ota::StartError;
+            auto r = stackchan::wifi_config::release_ota::start(tag, s_board_kind);
+            if (r) return nullptr;
+            switch (r.error()) {
+            case StartError::AlreadyRunning:    return "already running";
+            case StartError::BadTag:            return "bad tag";
+            case StartError::UnknownBoard:      return "unknown board";
+            case StartError::WorkerSpawnFailed: return "spawn failed";
+            }
+            return "fetch failed";
+        });
+    }
     // BLE audio streaming and the realtime voice conversation are mutually
     // exclusive — both saturate the radio/CPU and running them together
     // makes streaming playback choppy. Pass the conversation-enabled flag
     // so the sink refuses `begin` while voice chat is on.
 #if CONFIG_STACKCHAN_AUDIO_STREAM_ENABLED
+    stackchan::app::diag_heap("pre-audio_stream");
     stackchan::app::audio_stream::start(*g_state, cfg.openai_enabled);
 #else
     ESP_LOGI(kTag, "audio_stream: disabled at compile time (slim build)");
 #endif
 
+    // cores3 の DMA 対応内部RAM は BLE + WiFi + httpd + ディスプレイ + AFE + マイク
+    // I2S DMA を同時に賄えない (mic の 512B DMA が取れず失敗)。ASR モードでは BLE を
+    // 切ってマイク DMA を通す。設定は Wi-Fi httpd (Web ページ) で可能。gatt への
+    // 非BLE経路 (set_wifi_connected) は null ガード済みなので BLE off でも安全。
+    // BLE は全モードで起動 (設定に必要)。ASR モードの内部/DMA RAM は
+    // SPIRAM_MALLOC_RESERVE_INTERNAL 拡大 + AFE/タスクの PSRAM 寄せで捻出する。
+    stackchan::app::diag_heap("pre-config(ble)");
     if (auto r = stackchan::config::start(cfg); !r) {
         ESP_LOGE(kTag, "BLE config service failed to start: %d (continuing without BLE)",
                  static_cast<int>(r.error()));
     }
 
-    stackchan::app::wifi_start(cfg);
-    // Same sink/getter on the Wi-Fi side. The Wi-Fi service starts on a worker
-    // task after Wi-Fi STA gets an IP — the calls below race that; the setters
-    // tolerate being called before the HTTP server is up (the values are
-    // cached in static storage and applied once the handlers register).
-    stackchan::wifi_config::set_servo_range_mode_sink(&on_servo_range_mode);
-    stackchan::wifi_config::set_servo_positions_getter(&servo_positions);
-    stackchan::wifi_config::set_audio_metrics_getter(&audio_metrics_json);
-    stackchan::wifi_config::set_led_state_getter(&read_led_state);
-    stackchan::wifi_config::set_led_state_sink(&apply_led_patch);
-    stackchan::wifi_config::set_mic_lip_gain_getter(&read_mic_lip_gain);
-    stackchan::wifi_config::set_mic_lip_gain_sink(&apply_mic_lip_gain);
-    stackchan::wifi_config::set_board_kind(static_cast<std::uint8_t>(board.kind()));
+    // ESP-NOW モードでは WiFi STA(AP接続) を張らない — ESP-NOW は固定チャネル
+    // 前提で、AP に繋ぐとチャネルがホップして受信できなくなる。WiFi の初期化は
+    // 後段の espnow::start が固定チャネルで行う。httpd も上がらないため HTTP sink
+    // 登録も飛ばす (設定は別モードで行う)。
+    if (!espnow_any) {
+        stackchan::app::diag_heap("pre-wifi");
+        stackchan::app::wifi_start(cfg);
+        // Same sink/getter on the Wi-Fi side. The Wi-Fi service starts on a worker
+        // task after Wi-Fi STA gets an IP — the calls below race that; the setters
+        // tolerate being called before the HTTP server is up (the values are
+        // cached in static storage and applied once the handlers register).
+        stackchan::app::settings_sinks::register_http_sinks(
+            static_cast<std::uint8_t>(board.kind()));
+    } else {
+        ESP_LOGI(kTag, "ESP-NOW mode: skipping Wi-Fi STA / httpd (fixed-channel ESP-NOW below)");
+    }
     // (Channel /mcp/events bring-up happens AFTER start_conversation_task so
     //  the conv-task gets first dibs on contiguous internal RAM for its 3 ×
     //  8 KB segment buffers + TLS handshake. See below.)
@@ -1246,115 +819,26 @@ extern "C" void app_main()
         ESP_LOGW(kTag, "avatar_vm: load failed (%s) — using firmware default",
                  stackchan::avatar_vm::storage::to_string(loaded.error()));
     }
-    // Same closure for both transports: chr 0x21 (BLE) and POST /api/avatar-dsl
-    // (HTTP). The free function decays to a function pointer for the BLE
-    // setter, and converts implicitly to std::function for the HTTP one.
-    stackchan::config::set_avatar_bytecode_sink(&apply_avatar_bytecode);
-    stackchan::wifi_config::set_avatar_bytecode_sink(&apply_avatar_bytecode);
+    stackchan::app::settings_sinks::register_avatar_bytecode_sinks();
 
-    // Channel adapter (/mcp/*) sinks. Expression / balloon ride the existing
-    // SharedState pipelines (render_task picks them up next frame). `say`
-    // spawns a one-shot worker because synthesis + playback can take
-    // hundreds of ms, way too long to block the HTTP server task.
-    stackchan::wifi_config::set_mcp_expression_sink(
-        [](std::string_view name) {
-            if (g_state == nullptr) return;
-            // Map enum names to the Expression integer. Unknown names fall
-            // back to Neutral rather than rejecting — the HTTP handler has
-            // already accepted the request, so silent fallback is the kinder
-            // failure mode.
-            using E = stackchan::avatar::Expression;
-            int v = static_cast<int>(E::Neutral);
-            if (name == "happy")        v = static_cast<int>(E::Happy);
-            else if (name == "sad")     v = static_cast<int>(E::Sad);
-            else if (name == "angry")   v = static_cast<int>(E::Angry);
-            else if (name == "doubt")   v = static_cast<int>(E::Doubt);
-            else if (name == "sleepy")  v = static_cast<int>(E::Sleepy);
-            else if (name == "neutral") v = static_cast<int>(E::Neutral);
-            g_state->expression.store(v, std::memory_order_relaxed);
-        });
+    // 音声 DB (jvox) / HMM ボイス (.htsvoice) のロードは app_main 末尾
+    // (run_demo_loop 直前) まで遅延する — 下記 defer_voice_load を参照。
+    // アップロード sink は register_avatar_bytecode_sinks 内で登録済み。
 
-    stackchan::wifi_config::set_mcp_balloon_sink(
-        [](std::string_view text, std::uint32_t hold_ms) {
-            if (g_state == nullptr) return;
-            g_state->set_balloon_text(text, hold_ms);
-        });
+    // Camera capture / register sinks (no-op when the resident camera did
+    // not come up; /api/status's has_camera derives from this registration).
+    stackchan::app::camera_service::register_sinks(*g_state);
 
-    stackchan::wifi_config::set_lt_config_sink([](std::string_view json) {
-        if (g_state != nullptr) g_state->set_lt_config(json);
-    });
-
-    stackchan::wifi_config::set_mcp_say_kana_sink(
-        [](std::string_view kana_utf8) {
-            // Heap-copy the bytes — `kana_utf8` is owned by the HTTP request
-            // and won't survive the handler return. The task frees it.
-            auto* owned = new std::string{kana_utf8};
-            // 12 KiB stack in PSRAM (not internal RAM): steady-state internal-
-            // RAM largest is ~10 KiB after conversation_task brings up TLS, so
-            // an internal-RAM 12 KiB stack alloc silently fails (the firmware
-            // returns {"ok":true} but the worker is never scheduled, and the
-            // owned string leaks). The worker only touches PSRAM-friendly
-            // surfaces — jtts working buffers, PCM vector, M5.Speaker
-            // playRaw enqueue — none of which disable cache, so PSRAM stack
-            // is safe; vTaskDeleteWithCaps frees the stack at self-delete.
-            constexpr UBaseType_t kCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-            const BaseType_t rc = xTaskCreatePinnedToCoreWithCaps(
-                +[](void* arg) {
-                    std::unique_ptr<std::string> kana_text{static_cast<std::string*>(arg)};
-                    std::u32string kana = stackchan::app::decode_utf8(*kana_text);
-                    if (kana.empty()) {
-                        ESP_LOGW(kTag, "/mcp/say: empty / invalid utf8");
-                        vTaskDeleteWithCaps(nullptr);
-                        return;
-                    }
-                    constexpr std::uint32_t kRate = 16000;
-                    stackchan::jtts::Options opt;
-                    opt.voice = stackchan::jtts::Voice::Female;
-                    opt.sample_rate_hz = kRate;
-                    std::vector<std::int16_t> pcm;
-                    if (auto r = stackchan::jtts::synthesize(kana, pcm, opt); !r) {
-                        ESP_LOGW(kTag, "/mcp/say synth fail: %s",
-                                 stackchan::jtts::to_string(r.error()));
-                        vTaskDeleteWithCaps(nullptr);
-                        return;
-                    }
-                    if (pcm.empty()) {
-                        vTaskDeleteWithCaps(nullptr);
-                        return;
-                    }
-                    // Wait for any in-flight audio to finish so we don't
-                    // splice mid-utterance. playRaw queues internally so it
-                    // returns quickly, but we still wait here on the worker
-                    // to avoid two /mcp/say calls clobbering each other.
-                    while (M5.Speaker.isPlaying()) vTaskDelay(pdMS_TO_TICKS(20));
-                    M5.Speaker.playRaw(pcm.data(), pcm.size(), kRate, /*stereo=*/false);
-                    // Wait for the speaker queue to drain so the say_done event
-                    // matches the audible completion point (Claude can chain
-                    // "wait until done, then ...").
-                    while (M5.Speaker.isPlaying()) vTaskDelay(pdMS_TO_TICKS(20));
-                    stackchan::wifi_config::mcp_events::publish_say_done();
-                    vTaskDeleteWithCaps(nullptr);
-                },
-                // Pin to CPU 0 (not 1). CPU 1 hosts speaker/mic (prio 6),
-                // render (5), servo (4) — adding a 12 KiB PSRAM-stack worker
-                // there starves render long enough that touch taps get lost
-                // and IDLE1 trips task_wdt (observed 2026-06-07). CPU 0 has
-                // httpd + NimBLE event tasks but much more headroom.
-                "mcp_say", 12 * 1024, owned, tskIDLE_PRIORITY + 2, nullptr, 0, kCaps);
-            if (rc != pdPASS) {
-                // Without this log the firmware silently swallows the request
-                // (handler already returned 200 OK to the adapter). Surface
-                // the failure mode + the PSRAM headroom to diagnose later.
-                ESP_LOGE(kTag, "/mcp/say worker task create FAILED (PSRAM largest=%u)",
-                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
-                delete owned;
-            }
-        });
+    // /mcp/* channel sinks + the settings-page test-speak buttons.
+    stackchan::app::settings_sinks::register_mcp_sinks();
 
     // Wi-Fi live audio (RTP/L16 today). Like the BLE sink, mutually exclusive
     // with the conversation backend, so it self-disables when voice chat is on.
 #if CONFIG_STACKCHAN_WIFI_AUDIO_ENABLED
-    stackchan::app::wifi_audio::start(*g_state, cfg.openai_enabled, cfg.rtp_audio_enabled);
+    if (!espnow_any) {
+        stackchan::app::diag_heap("pre-wifi_audio");
+        stackchan::app::wifi_audio::start(*g_state, cfg.openai_enabled, cfg.rtp_audio_enabled);
+    }
 #else
     ESP_LOGI(kTag, "wifi_audio: disabled at compile time (slim build)");
 #endif
@@ -1372,22 +856,10 @@ extern "C" void app_main()
     // not needed in normal operation.
     // record_and_playback(2, "mic test");
 
-    // is_atom_nyan: legacy predicate covering "no servo bus + no LCD touch
-    // → use atom_status button overlay UI". AtomS3R / AtomS3 fall here.
-    // StopWatch ALSO has no servo bus but DOES have a CST820B touch panel,
-    // so it gets the CoreS3-style touch UI (ui::handle_tap) below — kept
-    // separate from this flag. Servo gating uses the wider no_servo_bus
-    // below; only the on-device UI choice keys off is_atom_nyan.
-    const bool is_atom_nyan =
-        board.kind() == stackchan::board::BoardKind::AtomNyan ||
-        board.kind() == stackchan::board::BoardKind::AtomS3;
-    // Boards without an SCS servo bus. Covers Atom family + StopWatch (no
-    // M5 base wiring) — used to gate servo-power bring-up, servo task
-    // start-up, and barge-in touch hit-tests that assume a head with
-    // servos.
-    const bool no_servo_bus =
-        is_atom_nyan ||
-        board.kind() == stackchan::board::BoardKind::StopWatch;
+    // Servo-bus availability comes from the profile (the Module Audio
+    // override already revoked has_servo_bus where the I2S pin steal
+    // applies — see the probe block above).
+    const bool no_servo_bus = !profile.has_servo_bus;
 
     // Servo bring-up is only meaningful on boards that actually have a servo
     // bus (CoreS3 + M5/Takao). Atom-nyan has no servos in Phase 1 scope; skip
@@ -1416,12 +888,10 @@ extern "C" void app_main()
         ESP_LOGW(kTag, "servo VM rail OFF: cfg.servo_enabled=false (set via settings UI)");
     }
 
-    const bool is_circular_display =
-        board.kind() == stackchan::board::BoardKind::StopWatch;
     g_render_args = new stackchan::app::RenderTaskArgs{
         .display = &board.display(),
         .state = g_state,
-        .circular_display = is_circular_display,
+        .circular_display = profile.circular_display,
     };
     const auto servo_limits = stackchan::app::parse_servo_limits(cfg.servo_limits_json);
     if (!no_servo_bus) {
@@ -1433,7 +903,7 @@ extern "C" void app_main()
             .limits = servo_limits,
         };
     }
-    g_touch = board.touch_sensor();
+    stackchan::board::Si12tTouch* const head_touch = board.touch_sensor();
 
     // API key + provider: pick whichever backend the user configured. The
     // openai_enabled flag still acts as a master "conversation off" switch
@@ -1467,25 +937,26 @@ extern "C" void app_main()
 
 #if CONFIG_STACKCHAN_CONVERSATION_ENABLED
     g_conversation_args = new stackchan::app::ConversationTaskArgs{
-        .state = g_state, .api_key = api_key, .provider = cfg.provider, .touch = g_touch,
+        .state = g_state, .api_key = api_key, .provider = cfg.provider, .touch = head_touch,
         .xiaozhi_url = xiaozhi_url, .xiaozhi_token = xiaozhi_token,
         .system_prompt = cfg.system_prompt.c_str(),
         .extra_headers = cfg.conv_extra_headers.c_str(),
+        .agent_url = cfg.agent_url.c_str(),
+        .agent_token = cfg.agent_token.c_str(),
         .seg_buf = g_conv_seg_buf};
 #else
     (void)api_key; (void)xiaozhi_url; (void)xiaozhi_token;
 #endif
 
-    // On-device UI is per-board: CoreS3 gets the 5-tab touchscreen settings UI,
-    // Atom-nyan gets the minimal status overlay toggled by USER_BUT. Only one
-    // is initialised; render_task dispatches based on which one's active().
-    if (is_atom_nyan) {
-        stackchan::app::atom_status::init(*g_state);
-    } else {
-        stackchan::app::ui::init(*g_state);
-    }
+    // Overlay screen stack: SoftAP QR screen + the per-board settings UI
+    // flavour (device_ui on touch boards, atom_status on button-only ones —
+    // profile.button_overlay_ui decides). render_task and demo_loop
+    // dispatch through screens:: from here on.
+    stackchan::app::diag_heap("pre-screens/render");
+    stackchan::app::screens::init(board.display(), *g_state, profile);
     stackchan::app::start_render_task(*g_render_args);
     if (!no_servo_bus && cfg.servo_enabled && g_servo_args != nullptr) {
+        stackchan::app::diag_heap("pre-servo");
         stackchan::app::start_servo_task(*g_servo_args);
     }
     // NeoPixel animation task. Driven by SharedState (led_mode / led_color /
@@ -1493,18 +964,104 @@ extern "C" void app_main()
     // (CoreS3 = GPIO9, AtomNyan = GPIO38; both surface a NekomimiLedStrip).
     if (auto* strip = board.led_strip(); strip != nullptr && !kLedTaskDisabledForDebug) {
         g_led_args = new stackchan::app::LedTaskArgs{g_state, strip};
+        stackchan::app::diag_heap("pre-led");
         stackchan::app::start_led_task(*g_led_args);
     } else if (kLedTaskDisabledForDebug) {
         ESP_LOGW(kTag, "led_task intentionally NOT started (kLedTaskDisabledForDebug)");
     }
     stackchan::app::start_nfc_task(*g_state);
+
+    // ESP-NOW リモコン受信: WiFi(固定チャネル) + esp-now を起動し、受信ポーズを
+    // servo 目標角へ写像する。角度は on-wire 生値が 0.1 度想定なので /10 して度に
+    // する。servo タスクが台形速度で追従する (speed はゴール速度として素通し)。
+    // laser は CoreS3 に該当 GPIO が無いので現状は無視 (診断ログのみ)。受信 cb は
+    // esp-now の専用タスクから呼ばれるため atomic store のみで軽量に保つ。
+#if defined(CONFIG_STACKCHAN_ESPNOW_REMOTE_ENABLED)
+    if (espnow_mode) {
+        if (no_servo_bus || !cfg.servo_enabled) {
+            ESP_LOGW(kTag, "ESP-NOW mode: servo bus unavailable/disabled — head will not move");
+        }
+        const auto limits = servo_limits;  // capture by value into the RX handler
+        auto handler = [limits](const stackchan::espnow::Pose& p) {
+            const float yaw_deg = std::clamp(static_cast<float>(p.yaw) / 10.0f,
+                                             static_cast<float>(limits.yaw_min_deg),
+                                             static_cast<float>(limits.yaw_max_deg));
+            const float pitch_deg = std::clamp(static_cast<float>(p.pitch) / 10.0f,
+                                               static_cast<float>(limits.pitch_min_deg),
+                                               static_cast<float>(limits.pitch_max_deg));
+            g_state->servo.target_yaw_deg.store(yaw_deg, std::memory_order_relaxed);
+            g_state->servo.target_pitch_deg.store(pitch_deg, std::memory_order_relaxed);
+            if (p.speed > 0) {
+                g_state->servo.speed_override.store(
+                    static_cast<std::uint16_t>(std::clamp<int>(p.speed, 0, 1023)),
+                    std::memory_order_relaxed);
+            }
+            // 受信の生存確認 + 写像の可視化 (~1 Hz に間引き。毎パケット出すと
+            // 50ms 周期のストリームでログが溢れる)。
+            static std::int64_t last_log_us = 0;
+            const std::int64_t now_us = esp_timer_get_time();
+            if (now_us - last_log_us > 1000000) {
+                last_log_us = now_us;
+                ESP_LOGI(kTag, "espnow pose: id=%u yaw=%d pitch=%d speed=%d laser=%u rssi=%d -> %.1f/%.1f deg",
+                         p.target_id, p.yaw, p.pitch, p.speed, p.laser, p.rssi, yaw_deg, pitch_deg);
+            }
+        };
+        const stackchan::espnow::ReceiverConfig ec{.channel = cfg.espnow_channel,
+                                                   .receiver_id = cfg.espnow_receiver_id};
+        if (auto r = stackchan::espnow::start(ec, handler); !r) {
+            ESP_LOGE(kTag, "ESP-NOW receiver failed to start: %s", esp_err_to_name(r.error()));
+        } else {
+            ESP_LOGI(kTag, "ESP-NOW remote receiver active (channel=%u id=%u)",
+                     cfg.espnow_channel, cfg.espnow_receiver_id);
+        }
+    }
+
+    // ESP-NOW 姿勢配信 (Sender): 自機の現在(指令)姿勢を 50ms 毎に broadcast し、
+    // もう 1 台の EspNowRemote 受信機がミラーする。頭部はローカルのアイドル動作
+    // (demo_loop) が駆動するので external_servo_control は立てない。公式 Sender と
+    // 同じ 50ms 周期・speed=800・laser=0。degree→0.1° 生値 (×10)。
+    if (espnow_sender_mode) {
+        const stackchan::espnow::SenderConfig sc{.channel = cfg.espnow_channel,
+                                                 .target_id = cfg.espnow_receiver_id};
+        if (auto r = stackchan::espnow::start_sender(sc); !r) {
+            ESP_LOGE(kTag, "ESP-NOW sender failed to start: %s", esp_err_to_name(r.error()));
+        } else {
+            ESP_LOGI(kTag, "ESP-NOW pose sender active (channel=%u target=%u)",
+                     cfg.espnow_channel, cfg.espnow_receiver_id);
+            xTaskCreatePinnedToCore(
+                +[](void*) {
+                    for (;;) {
+                        const float yaw_deg =
+                            g_state->servo.target_yaw_deg.load(std::memory_order_relaxed);
+                        const float pitch_deg =
+                            g_state->servo.target_pitch_deg.load(std::memory_order_relaxed);
+                        const auto yaw = static_cast<std::int16_t>(yaw_deg * 10.0f);
+                        const auto pitch = static_cast<std::int16_t>(pitch_deg * 10.0f);
+                        stackchan::espnow::send(yaw, pitch, /*speed=*/800, /*laser=*/0);
+                        static std::int64_t last_log_us = 0;
+                        const std::int64_t now_us = esp_timer_get_time();
+                        if (now_us - last_log_us > 1000000) {
+                            last_log_us = now_us;
+                            ESP_LOGI(kTag, "espnow tx: yaw=%d pitch=%d (%.1f/%.1f deg)", yaw, pitch,
+                                     yaw_deg, pitch_deg);
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(50));
+                    }
+                },
+                "espnow_tx", 4096, nullptr, tskIDLE_PRIORITY + 2, nullptr, 0);
+        }
+    }
+#endif
+
     // The conversation task waits for Wi-Fi internally, then takes over the
     // I2S bus for always-on voice chat. Started after the boot-time mic test
     // so the two never contend for the bus. Gated by Kconfig so the AtomS3
     // (no-PSRAM) slim profile drops the whole TLS / WebSocket / assistant
     // PCM ring stack at compile time.
 #if CONFIG_STACKCHAN_CONVERSATION_ENABLED
-    stackchan::app::start_conversation_task(*g_conversation_args);
+    if (!espnow_any) {
+        stackchan::app::start_conversation_task(*g_conversation_args);
+    }
 #else
     ESP_LOGI(kTag, "conversation: disabled at compile time (slim build)");
 #endif
@@ -1514,7 +1071,16 @@ extern "C" void app_main()
     // `mouth_open` and the I2S bus stays free for the mic to own. The task
     // yields to any speaker activity (balloon say / MCP say / OTA chime) and
     // re-acquires the mic afterwards. See main/mic_lip_sync_task.cpp.
-    if (!cfg.openai_enabled && !cfg.jtts_idle_enabled) {
+    if (asr_mode) {
+        // ローカル音声 (ASR) モード: マイクは ASR (WakeNet) が占有するので lip-sync は
+        // 起動しない。AFE の生成 (asr_probe_run) は httpd 起動後まで遅延する — AFE が
+        // 内部 RAM を断片化させると httpd の 12 KiB 連続ブロック確保が失敗するため
+        // (HMM ボイス ロードと同じ理由・下の http_started() 待ち後で生成)。
+        ESP_LOGI(kTag, "ASR mode: WakeNet listening (lip-sync skipped; AFE deferred)");
+    } else if (espnow_any) {
+        // ESP-NOW モード: 頭部が主役。マイク lip-sync は起動しない。
+        ESP_LOGI(kTag, "ESP-NOW mode: mic lip-sync skipped (remote drives the head)");
+    } else if (!cfg.openai_enabled && !cfg.jtts_idle_enabled) {
         ESP_LOGI(kTag, "mic lip-sync: starting (conversation off, jtts idle off)");
         stackchan::app::start_mic_lip_sync_task(*g_state);
     } else {
@@ -1529,13 +1095,16 @@ extern "C" void app_main()
     // stack for the same pool. mcp_events::start allocates the queue (in
     // PSRAM) and a 3 KiB internal-RAM stack for the diff monitor — small but
     // fragmenting if it lands before the segment buffers.
+    stackchan::app::diag_heap("pre-mcp_events");
     stackchan::wifi_config::mcp_events::start(+[]() -> int {
         return g_state == nullptr ? 0
-                                  : static_cast<int>(g_state->conversation_status.load(
+                                  : static_cast<int>(g_state->conv.status.load(
                                         std::memory_order_relaxed));
     });
     // Fire the boot event once Wi-Fi has an IP — Claude wants the address +
-    // FW version up front, both meaningless before the IP is assigned.
+    // FW version up front, both meaningless before the IP is assigned. Skipped
+    // in ESP-NOW mode (no STA association → the waiter would spin forever).
+    if (!espnow_any)
     xTaskCreatePinnedToCore(
         +[](void* arg) {
             const std::uint8_t kind = *static_cast<std::uint8_t*>(arg);
@@ -1562,6 +1131,49 @@ extern "C" void app_main()
 
     ESP_LOGI(kTag, "ready");
 
+    // OTA rollback self-test. If we're running a freshly-OTA'd image the
+    // bootloader left it in ESP_OTA_IMG_PENDING_VERIFY; reaching here means
+    // core init (Board::begin / NVS / config load / render + servo + LED tasks)
+    // completed without a boot-loop crash, so promote the image to VALID and
+    // cancel the pending rollback. Runs on the app_main task, whose stack is in
+    // internal RAM — required because esp_ota_* touches flash / NVS with the
+    // instruction cache disabled and a PSRAM stack would be unreadable there.
+    // We wait a short beat first so the tasks we just spawned get a chance to
+    // run (and crash, if the image is bad) before we commit. Only images in
+    // PENDING_VERIFY are promoted; a normal boot from a VALID / factory image
+    // is a no-op.
+    if (s_adr_layout) {
+        // ADR-001: 起動確認。主要サブシステム (表示・サーボ・無線) の初期化が済んだ
+        // この時点で bootctl の pending を落とす。失敗した起動はブートローダーが
+        // 試行回数で数え、上限で Recovery に落とす。
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        if (auto r = stackchan::flash_layout::confirm_boot(); r) {
+            ESP_LOGI(kTag, "boot confirmed (bootctl pending cleared)");
+        } else {
+            ESP_LOGE(kTag, "confirm_boot: %s", stackchan::flash_layout::error_name(r.error()));
+        }
+    } else {
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+        if (running != nullptr &&
+            esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+            ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            esp_err_t verr = esp_ota_mark_app_valid_cancel_rollback();
+            if (verr == ESP_OK) {
+                ESP_LOGI(kTag, "OTA self-test passed — image marked VALID (rollback cancelled)");
+            } else {
+                ESP_LOGE(kTag, "esp_ota_mark_app_valid_cancel_rollback failed: %s",
+                         esp_err_to_name(verr));
+            }
+        }
+    }
+
+    // 起動音はここ (起動確認の後 = 各サブシステム初期化完了後) で鳴らす。
+    // 会話タスクはこのフラグを待ってからマイクを開く (I2S 共有の衝突回避)。
+    play_boot_sounds();
+    g_state->boot_sounds_done.store(true, std::memory_order_release);
+
 #if CONFIG_STACKCHAN_QR_TEST_AT_BOOT
     // Phase 1+2 bring-up trigger: spawn a one-shot waiter that defers the
     // QR scanner spin-up until 30 s after `ready`, giving Wi-Fi STA, BLE
@@ -1580,6 +1192,77 @@ extern "C" void app_main()
         "qr_boot", 3072, &board, tskIDLE_PRIORITY + 1, nullptr, 0);
 #endif
 
-    demo_loop(cfg.jtts_config_json, board.has_battery(), is_atom_nyan,
-              cfg.openai_enabled, cfg.jtts_idle_enabled, servo_limits);
+    // HMM ボイス / 音声 DB のロードをここまで遅延させる。HMM ボイスの
+    // mmap+パースは内部 RAM を大きく消費・断片化させるので、これを httpd_start
+    // より先にやると httpd タスク (12 KiB 内部スタック) の確保が
+    // ESP_ERR_HTTPD_TASK で失敗し、ping は通るが HTTP が全く上がらなくなる
+    // (実機で判明。内部 RAM には 12 KiB 級の連続ブロックが実質 1 個しか無い)。
+    // httpd が上がる (= 12 KiB を確保する) まで待ってからロードすれば、その後の
+    // 断片化は httpd に影響しない。パースはこの main タスクの 16 KiB スタックで
+    // 行う (別ローダ タスクを作るとその内部スタック予約が httpd と競合するため
+    // NG)。render は別タスクなので、ここで数秒待っても顔描画は止まらない。
+    // Wi-Fi 未接続 (プロビジョニング等) で httpd が上がらない場合は ~40 s で
+    // 諦めてロード (競合する httpd が無いので問題ない)。
+    // ESP-NOW モードは httpd も TTS も使わないので、httpd 待ちもボイス ロードも
+    // 飛ばして即 demo_loop へ (顔 + 頭部追従のみ)。
+    if (!espnow_any) {
+        for (int i = 0; i < 80 && !stackchan::wifi_config::http_started(); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        // ASR モードでは重い HMM / unit ボイスをロードしない — その内部/DMA RAM を
+        // AFE + マイク I2S DMA に回すため。ウェイクワードの返事「はい」は軽い formant
+        // TTS で十分。他モードは従来どおり全ボイスを使う。
+        if (!asr_mode) {
+            if (const auto units = stackchan::app::voice_db::init(); units > 0) {
+                ESP_LOGI(kTag, "jvox: voice DB active (%u units) — unit-concat TTS enabled", units);
+            }
+        } else {
+            // ASR モードでは重い unit ボイス DB は積まないが、HMM ボイスは返事の音質の
+            // ため載せる (16kHz モデルなら高速)。RAM に載るか実測で確認。
+            ESP_LOGI(kTag, "ASR mode: unit voice DB skipped");
+        }
+        stackchan::app::diag_heap("pre-hmm_voice(http up)");
+        if (stackchan::app::hmm_voice::init()) {
+            ESP_LOGI(kTag, "hts: HMM voice active — HMM TTS enabled");
+        }
+        if (stackchan::app::sano_weights::init()) {
+            ESP_LOGI(kTag, "sanoTTS: weights active — neural TTS enabled");
+        }
+    }
+
+    // ASR モードの AFE 生成は httpd (+ HMM ボイス) の後まで遅延 — httpd が先に
+    // 12 KiB 連続ブロックを取れるようにするため。タスク スタックは PSRAM。
+    if (asr_mode) {
+        asr_probe_run(*g_state);
+    }
+
+    // ダンス エンジン: 音声同期でサーボを駆動する。マイク/スピーカーを占有する
+    // ASR や、頭部を外部制御する ESP-NOW とは排他 (通常モードのみ)。トリガは
+    // HTTP /api/dance/start|stop (BLE/画面は P4)。
+    if (!asr_mode && !espnow_any) {
+        stackchan::app::diag_heap("pre-dance");
+        stackchan::app::start_dance_engine(*g_state, servo_limits);
+        stackchan::wifi_config::set_dance_control_sink(&stackchan::app::dance_control);
+        stackchan::wifi_config::set_dance_data_sink(&stackchan::app::dance_upload);
+    }
+
+    // LT timekeeper の残り時間を HTTP (GET /api/lt/status) から読めるようにする。
+    // タイマー本体は demo_loop が回すので、ここは SharedState.lt の読み出しのみ。
+    stackchan::wifi_config::set_lt_state_getter(&lt_state_view);
+
+    stackchan::app::diag_heap("pre-demo_loop");
+    stackchan::app::run_demo_loop({
+        .state = g_state,
+        .board = &board,
+        .touch = head_touch,
+        .proximity = board.proximity_sensor(),
+        .jtts_config_json = cfg.jtts_config_json,
+        .has_battery = board.has_battery(),
+        .btn_a_toggles_ui = profile.btn_a_toggles_ui,
+        .touch_gaze_follow = profile.touch_gaze_follow,
+        .conversation_enabled = cfg.openai_enabled,
+        .jtts_idle_enabled = cfg.jtts_idle_enabled,
+        .external_servo_control = espnow_mode,
+        .limits = servo_limits,
+    });
 }

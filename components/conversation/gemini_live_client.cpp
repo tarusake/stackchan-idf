@@ -121,6 +121,8 @@ public:
 
         setup_sent_ = false;
         audio_seq_ = 0;
+        tx_evicted_total_.store(0, std::memory_order_relaxed);
+        last_evict_log_ms_ = 0;
         set_state(ConversationState::Connecting);
 
         audio_tx_queue_ = xQueueCreate(kAudioTxQueueLen, sizeof(AudioChunk*));
@@ -199,7 +201,7 @@ public:
                 return tl::unexpected{ConversationError::SendFailed};
             }
             ++eviction_count_;
-            ESP_LOGW(kTag, "audio tx queue full; evicted oldest chunk");
+            note_tx_eviction(now_ms);
         }
         return {};
     }
@@ -249,6 +251,26 @@ public:
                   : tl::unexpected{ConversationError::SendFailed};
     }
 
+    tl::expected<void, ConversationError> push_text(std::string_view text)
+    {
+        std::lock_guard lock{send_mutex_};
+        if (client_ == nullptr || !esp_websocket_client_is_connected(client_)) {
+            return tl::unexpected{ConversationError::NotConnected};
+        }
+        // BidiGenerateContentRealtimeInput.text: text fed into the realtime
+        // stream as user input, which the native-audio models answer like a
+        // spoken turn. (clientContent.turns with turnComplete — the
+        // half-cascade way — makes gemini-2.5-flash-native-audio close the
+        // socket with 1011 'Internal error occurred.' mid-session, observed
+        // 2026-10-15.)
+        cJSON* root = cJSON_CreateObject();
+        cJSON* ri = cJSON_AddObjectToObject(root, "realtimeInput");
+        cJSON_AddStringToObject(ri, "text", std::string{text}.c_str());
+        const bool ok = send_json(root);
+        cJSON_Delete(root);
+        return ok ? tl::expected<void, ConversationError>{} : tl::unexpected{ConversationError::SendFailed};
+    }
+
     tl::expected<void, ConversationError> cancel_response()
     {
         // Gemini Live triggers barge-in server-side from incoming audio
@@ -260,10 +282,29 @@ public:
 
     ConversationState state() const { return state_.load(std::memory_order_relaxed); }
 
+    std::uint32_t tx_evicted_chunks() const { return tx_evicted_total_.load(std::memory_order_relaxed); }
+
     void set_event_callback(EventCallback cb) { event_callback_ = std::move(cb); }
 
 private:
     // ---- lifecycle ---------------------------------------------------------
+
+    // Count a mic-uplink eviction and emit at most one warning per
+    // kEvictLogIntervalMs — under sustained congestion push_audio evicts on
+    // every chunk (~10 Hz), and a per-chunk ESP_LOGW floods the serial log.
+    // The cumulative total is published per turn via tx_evicted_chunks().
+    // Runs only on the push_audio caller's task, so last_evict_log_ms_ needs
+    // no synchronisation; the total is atomic because it is read cross-task.
+    void note_tx_eviction(std::uint32_t now_ms)
+    {
+        static constexpr std::uint32_t kEvictLogIntervalMs = 5000;
+        const std::uint32_t total = tx_evicted_total_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (last_evict_log_ms_ == 0 || now_ms - last_evict_log_ms_ >= kEvictLogIntervalMs) {
+            ESP_LOGD(kTag, "audio tx queue full; evicting oldest chunks (%u evicted this session)",
+                     static_cast<unsigned>(total));
+            last_evict_log_ms_ = now_ms;
+        }
+    }
 
     void teardown()
     {
@@ -459,7 +500,10 @@ private:
         }
         std::memcpy(rx_buffer_ + rx_len_, data->data_ptr, chunk);
         rx_len_ += chunk;
-        if (rx_len_ < total) return; // wait for the rest
+        // Require total > 0: a payload_len==0 fragment (with data_len>0) would
+        // otherwise satisfy rx_len_ >= total immediately and parse an
+        // incomplete JSON frame. Wait for the framed total to be known.
+        if (rx_len_ < total || total == 0) return; // wait for the rest
         parse_server_event(rx_buffer_, rx_len_);
         rx_len_ = 0;
     }
@@ -493,6 +537,24 @@ private:
         cJSON* gen_cfg = cJSON_AddObjectToObject(setup, "generationConfig");
         cJSON* mods = cJSON_AddArrayToObject(gen_cfg, "responseModalities");
         cJSON_AddItemToArray(mods, cJSON_CreateString("AUDIO"));
+        // The 2.5 native-audio models "think" before answering by default.
+        // On the device that showed up as 15-30 s of silence after the user
+        // stopped talking, thought-summary text parts in modelTurn, and the
+        // model voicing "tool_code get_time()" instead of issuing a real
+        // functionCall. A zero budget turns thinking off; a model that
+        // doesn't support the field ignores it.
+        {
+            cJSON* think = cJSON_AddObjectToObject(gen_cfg, "thinkingConfig");
+            cJSON_AddNumberToObject(think, "thinkingBudget", 0);
+        }
+        // Server VAD tuning: end the user's turn quickly after they stop
+        // (a tabletop robot is a short-utterance, back-and-forth setting).
+        {
+            cJSON* rti = cJSON_AddObjectToObject(setup, "realtimeInputConfig");
+            cJSON* aad = cJSON_AddObjectToObject(rti, "automaticActivityDetection");
+            cJSON_AddStringToObject(aad, "endOfSpeechSensitivity", "END_SENSITIVITY_HIGH");
+            cJSON_AddNumberToObject(aad, "silenceDurationMs", 600);
+        }
         if (!config_.voice.empty()) {
             cJSON* speech_cfg = cJSON_AddObjectToObject(gen_cfg, "speechConfig");
             cJSON* voice_cfg = cJSON_AddObjectToObject(speech_cfg, "voiceConfig");
@@ -524,6 +586,7 @@ private:
                 cJSON* d = cJSON_CreateObject();
                 cJSON_AddStringToObject(d, "name", t.name.c_str());
                 cJSON_AddStringToObject(d, "description", t.description.c_str());
+                if (t.non_blocking) cJSON_AddStringToObject(d, "behavior", "NON_BLOCKING");
                 cJSON* params = cJSON_Parse(t.parameters_json.c_str());
                 if (params != nullptr) {
                     // `parameters` expects Google's OpenAPI 3.0.3 subset
@@ -574,8 +637,8 @@ private:
         // Audio (inlineData) is skipped — it's multi-KB base64 that dwarfs
         // everything else and is already captured by the per-100-chunk
         // audio_send heartbeat.
-        if (rx_log_count_ < 5 && std::strstr(json, "\"inlineData\"") == nullptr) {
-            const std::size_t snip = std::min<std::size_t>(len, 384);
+        if (std::strstr(json, "\"inlineData\"") == nullptr) {
+            const std::size_t snip = std::min<std::size_t>(len, rx_log_count_ < 5 ? 384 : 160);
             ESP_LOGI(kTag, "rx[%u/%uB]: %.*s%s",
                      rx_log_count_, static_cast<unsigned>(len),
                      static_cast<int>(snip), json, snip < len ? "…" : "");
@@ -919,8 +982,10 @@ private:
                      static_cast<unsigned long>(audio_seq_),
                      static_cast<unsigned long>(dt), n, send_rc);
         } else if (dt >= 100 || (audio_seq_ % 100) == 1) {
+            // Debug-only: per-send lines flood the log on a congested uplink.
+            // The per-turn metrics(mic) summary carries the aggregate stats.
             const UBaseType_t queued = uxQueueMessagesWaiting(audio_tx_queue_);
-            ESP_LOGI(kTag, "audio send seq=%lu dt=%lums queued=%u",
+            ESP_LOGD(kTag, "audio send seq=%lu dt=%lums queued=%u",
                      static_cast<unsigned long>(audio_seq_),
                      static_cast<unsigned long>(dt),
                      static_cast<unsigned>(queued));
@@ -958,9 +1023,23 @@ private:
     std::size_t send_fail_count_{0};  // esp_websocket_client_send_text rc <= 0
     std::size_t silent_drop_count_{0};// send_one_chunk silently dropped (state != Listening etc.)
     std::uint32_t last_push_ms_{0};   // for push_interval_ms_ deltas; 0 = no prior
+    // Session-cumulative eviction count (vs the per-turn eviction_count_
+    // above). Read cross-task by tx_evicted_chunks() → conv-task metrics.
+    std::atomic<std::uint32_t> tx_evicted_total_{0};
+    std::uint32_t last_evict_log_ms_{0}; // note_tx_eviction rate limiter; 0 = never logged
 
     // Resumption handle from goAway / sessionResumptionUpdate. Empty means
     // no prior session.
+    //
+    // THREADING INVARIANT: session_handle_ is only ever touched on the WS
+    // event task. The three access sites — the 1008 clear in the CLOSED
+    // handler, the read in send_setup() (invoked from WEBSOCKET_EVENT_CONNECTED)
+    // and the assign in handle_session_resumption_update() (reached via
+    // WEBSOCKET_EVENT_DATA) — all run on that single task and are thus
+    // serialized. Do NOT read or write it from the audio TX / conversation
+    // tasks; if that ever becomes necessary, add explicit synchronization
+    // (a dedicated mutex, not send_mutex_, to avoid ordering issues with the
+    // send path).
     std::string session_handle_;
 
     // Stash of the last WS close frame (opcode 0x08) we saw on this client.
@@ -998,6 +1077,11 @@ void GeminiLiveClient::set_event_callback(EventCallback cb)
     impl_->set_event_callback(std::move(cb));
 }
 
+std::uint32_t GeminiLiveClient::tx_evicted_chunks() const
+{
+    return impl_->tx_evicted_chunks();
+}
+
 tl::expected<void, ConversationError>
 GeminiLiveClient::start(const ConversationConfig& config)
 {
@@ -1021,6 +1105,11 @@ tl::expected<void, ConversationError>
 GeminiLiveClient::submit_tool_result(std::string_view call_id, std::string_view output_json)
 {
     return impl_->submit_tool_result(call_id, output_json);
+}
+
+tl::expected<void, ConversationError> GeminiLiveClient::push_text(std::string_view text)
+{
+    return impl_->push_text(text);
 }
 
 tl::expected<void, ConversationError> GeminiLiveClient::cancel_response()

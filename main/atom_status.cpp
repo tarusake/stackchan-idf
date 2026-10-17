@@ -17,6 +17,7 @@
 #include <config_service/config_service.hpp>
 #include <config_service/config_store.hpp>
 
+#include "ap_screen.hpp"
 #include "wifi_sta.hpp"
 
 namespace stackchan::app::atom_status {
@@ -35,20 +36,29 @@ std::uint32_t now_ms_local()
 std::uint32_t g_last_draw_ms = 0;
 
 // Long-press cycle state. AtomS3R / AtomS3 have no on-screen settings UI,
-// so the only way to change operation_mode locally is to hold the front
-// button while the status overlay is up — that cycles to the next mode,
-// saves, and reboots. 1500 ms threshold; the press-down sets the timestamp
-// and a single edge-trigger inside the poll fires the cycle exactly once.
-constexpr std::uint32_t kLongPressMs = 1500;
+// so we overload the single front button (M5.BtnA) with a duration-based
+// gesture vocab:
+//   - short tap                            → toggle the status overlay
+//   - 1.5 s while overlay UP               → cycle operation_mode + reboot
+//   - 1.5–5 s while overlay DOWN, released → toggle one-touch speaker mute
+//     (fires on release, not at the 1.5 s mark, so holding on toward the
+//      5 s AP threshold does not also flip the mute state)
+//   - 5.0 s while overlay DOWN (idle)      → toggle SoftAP provisioning
+//     (so an iOS user without home Wi-Fi can hold-press to bring up the
+//      QR + AP without needing the overlay open first)
+// Press-down sets the timestamp; each threshold edge-triggers exactly once
+// while still held.
+constexpr std::uint32_t kLongPressMs   = 1500;  // mode cycle (overlay up)
+constexpr std::uint32_t kApPressMs     = 5000;  // AP toggle  (overlay down)
 std::uint32_t g_press_start_ms = 0;
 bool g_long_press_fired = false;
+bool g_ap_press_fired   = false;
 
 void cycle_operation_mode_and_reboot()
 {
     config::DeviceConfig cfg = config::load();
-    const std::uint8_t cur = static_cast<std::uint8_t>(cfg.operation_mode);
-    const std::uint8_t next = (cur + 1) % 3;
-    cfg.operation_mode = static_cast<config::OperationMode>(next);
+    // 順序と選択可能数は config が一元管理 (ASR 有効時のみ AsrLocal を含む)。
+    cfg.operation_mode = config::next_operation_mode(cfg.operation_mode);
     (void)config::store::save(cfg);
     esp_restart();
 }
@@ -76,16 +86,10 @@ const char* conv_status_label(ConvStatus s)
     case ConvStatus::Yielded:      return "yld";
     case ConvStatus::Reconnecting: return "recn..";
     case ConvStatus::Error:        return "err";
-    }
-    return "?";
-}
-
-const char* op_mode_short(config::OperationMode m)
-{
-    switch (m) {
-    case config::OperationMode::MicLipSync:   return "mic";
-    case config::OperationMode::JttsRandom:   return "jtts";
-    case config::OperationMode::Conversation: return "conv";
+    case ConvStatus::UserSpeaking: return "hear";
+    case ConvStatus::Thinking:     return "think";
+    case ConvStatus::ToolRunning:  return "tool";
+    case ConvStatus::AgentWaiting: return "agent";
     }
     return "?";
 }
@@ -109,31 +113,64 @@ void poll_button()
 {
     // M5.update() is called by demo_loop on each iteration; we just look at
     // the latched press state.
-    //
-    // Short tap (release before 1.5 s) → toggle the overlay (existing
-    // behaviour).
-    // Long press (held ≥ 1.5 s while the overlay is up) → cycle the
-    // operation_mode and reboot. The reboot doesn't return.
     if (M5.BtnA.wasPressed()) {
         g_press_start_ms = now_ms_local();
         g_long_press_fired = false;
+        g_ap_press_fired   = false;
     }
+    const std::uint32_t held = now_ms_local() - g_press_start_ms;
+    // 1.5 s while overlay is up → cycle operation_mode + reboot (does not
+    // return). Suppressed when AP screen is showing because the user is
+    // mid-provisioning; we don't want a wrist-bump to wipe their progress.
     if (M5.BtnA.isPressed() && !g_long_press_fired &&
-        now_ms_local() - g_press_start_ms >= kLongPressMs) {
+        held >= kLongPressMs) {
         g_long_press_fired = true;
-        if (g_active.load(std::memory_order_relaxed)) {
+        if (g_active.load(std::memory_order_relaxed) &&
+            !ap_screen::active()) {
             cycle_operation_mode_and_reboot();
             // unreached
         }
     }
+    // 5 s while overlay is DOWN → toggle SoftAP provisioning. The threshold
+    // is intentionally well past the mode-cycle one so a too-long press on
+    // the overlay does NOT spill into AP mode. When the overlay is up the
+    // 1.5 s gate already fired the mode cycle (which reboots), so this
+    // branch is reachable only from the idle / AP-screen states.
+    if (M5.BtnA.isPressed() && !g_ap_press_fired &&
+        held >= kApPressMs) {
+        g_ap_press_fired = true;
+        const bool overlay_up = g_active.load(std::memory_order_relaxed);
+        if (!overlay_up || ap_screen::active()) {
+            if (wifi_ap_active()) {
+                wifi_disable_ap_mode();
+            } else {
+                wifi_enable_ap_mode();
+            }
+        }
+    }
     if (M5.BtnA.wasReleased()) {
-        // Suppress the short-tap toggle if the long-press path already
-        // fired (we'd have rebooted anyway, so this is just defensive).
-        if (!g_long_press_fired) {
-            g_active.store(!g_active.load(std::memory_order_relaxed),
-                           std::memory_order_relaxed);
+        // Short tap → overlay toggle. Suppress if either long-press path
+        // already fired (mode cycle reboots; AP toggle should not also
+        // flip the overlay state).
+        const bool overlay_up = g_active.load(std::memory_order_relaxed);
+        if (!g_long_press_fired && !g_ap_press_fired) {
+            g_active.store(!overlay_up, std::memory_order_relaxed);
+        } else if (g_long_press_fired && !g_ap_press_fired &&
+                   !overlay_up && !ap_screen::active()) {
+            // 1.5 s ≤ hold < 5 s from the idle avatar screen → one-touch
+            // speaker mute toggle. When the overlay is up the 1.5 s edge
+            // already cycled the mode (and rebooted), so reaching here
+            // with the flag set means the hold started overlay-down.
+            // demo_loop watches the atom and re-applies the M5.Speaker
+            // volume; render_task shows the mute badge for feedback.
+            if (g_state != nullptr) {
+                g_state->speaker.muted.store(
+                    !g_state->speaker.muted.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+            }
         }
         g_long_press_fired = false;
+        g_ap_press_fired   = false;
     }
 }
 
@@ -167,7 +204,7 @@ bool draw(avatar::RichCanvas& canvas)
     const bool wifi = wifi_is_connected();
     const bool ble = config::ble_connected();
     const std::string ip = current_ip();
-    const ConvStatus cs = g_state ? g_state->conversation_status.load(std::memory_order_relaxed)
+    const ConvStatus cs = g_state ? g_state->conv.status.load(std::memory_order_relaxed)
                                   : ConvStatus::Disabled;
 
     // Format wall-clock time. SNTP sets system time on first WiFi GOT_IP
@@ -211,6 +248,14 @@ bool draw(avatar::RichCanvas& canvas)
         canvas.drawString(value, val_x, y);
     };
 
+    // Mute marker folded into the Mode row — a dedicated row would push the
+    // 128 px layout past the panel edge.
+    const bool muted = g_state != nullptr &&
+                       g_state->speaker.muted.load(std::memory_order_relaxed);
+    char mode_buf[20];
+    std::snprintf(mode_buf, sizeof(mode_buf), "%s%s", config::operation_mode_short(g_op_mode),
+                  muted ? " (mute)" : "");
+
     int row = 0;
     kv(row++, "FW",   app ? app->version : "?", fg);
     kv(row++, "SSID", g_ssid.empty() ? "(unset)" : g_ssid.c_str(), fg);
@@ -218,7 +263,7 @@ bool draw(avatar::RichCanvas& canvas)
     kv(row++, "Wifi", wifi ? "up" : "down", wifi ? ok : off);
     kv(row++, "BLE",  ble ? "conn" : "wait", ble ? ok : fg);
     kv(row++, "Conv", conv_status_label(cs), fg);
-    kv(row++, "Mode", op_mode_short(g_op_mode), fg);
+    kv(row++, "Mode", mode_buf, muted ? off : fg);
     kv(row++, "Time", time_buf, fg);
 
     // Hint: short tap dismisses; long press cycles mode + reboots.

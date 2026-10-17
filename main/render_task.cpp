@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kenta IDA <fuga@fugafuga.org>
 // SPDX-License-Identifier: BSL-1.0
 
+#include <config_service/task_stack.hpp>
 #include "render_task.hpp"
 
 #include <cstdio>
@@ -12,12 +13,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#include "atom_status.hpp"
 #include "avatar/avatar.hpp"
 #include "avatar/canvas.hpp"
 #include "avatar/canvas_m5gfx.hpp"
-#include "device_ui.hpp"
 #include "face_config.hpp"
+#include "screens.hpp"
 
 namespace stackchan::app {
 
@@ -67,6 +67,79 @@ void draw_battery_gauge(RichCanvas& canvas, int pct)
     canvas.end_group();
 }
 
+// One-touch mute badge: a struck-through speaker glyph shown whenever
+// speaker_muted is set, so the user can tell at a glance why the device is
+// silent. Drawn in the top-left corner — on touch boards the same corner is
+// the tap zone (device_ui::handle_tap) that toggles the flag, so the badge
+// doubles as the "tap here to unmute" affordance.
+void draw_mute_badge(RichCanvas& canvas, int x, int y)
+{
+    constexpr int w = 34, h = 16;
+    const std::uint16_t white = canvas.color565(235, 235, 235);
+    const std::uint16_t black = canvas.color565(0, 0, 0);
+    const std::uint16_t red = canvas.color565(230, 110, 110);
+
+    canvas.begin_group(x - 1, y - 1, w + 2, h + 2);
+    canvas.fillRoundRect(x - 1, y - 1, w + 2, h + 2, 3, black);
+    canvas.drawRoundRect(x - 1, y - 1, w + 2, h + 2, 3, red);
+    // Speaker glyph: driver box + cone.
+    canvas.fillRect(x + 5, y + 5, 4, 6, white);
+    canvas.fillTriangle(x + 9, y + 8, x + 16, y + 1, x + 16, y + 15, white);
+    // Diagonal red bar across the glyph (two triangles — the Canvas
+    // abstraction has no thick-line primitive).
+    canvas.fillTriangle(x + 20, y + 1, x + 24, y + 1, x + 32, y + 15, red);
+    canvas.fillTriangle(x + 20, y + 1, x + 28, y + 15, x + 32, y + 15, red);
+    canvas.end_group();
+}
+
+// Conversation-phase badge, top-right. Only in Conversation mode (status !=
+// Disabled). Makes the turn visible: 待受 → 聞き取り中 → 応答待ち → (ツール) →
+// 応答中, plus connection states, so a silent device is explainable at a glance.
+// `right`/`top` are the corner insets (round panels pass a larger inset).
+void draw_conv_status(RichCanvas& canvas, ConvStatus st, int canvas_w, int right, int top)
+{
+    const char* text = nullptr;
+    std::uint16_t dot = canvas.color565(150, 150, 150);
+    const std::uint16_t ok = canvas.color565(80, 220, 120);
+    const std::uint16_t busy = canvas.color565(235, 200, 90);
+    const std::uint16_t live = canvas.color565(90, 170, 255);
+    const std::uint16_t err = canvas.color565(230, 110, 110);
+    switch (st) {
+    case ConvStatus::Disabled: return;
+    case ConvStatus::WaitingWifi: text = "Wi-Fi待ち"; dot = busy; break;
+    case ConvStatus::Connecting: text = "接続中"; dot = busy; break;
+    case ConvStatus::Listening: text = "待受中"; dot = ok; break;
+    case ConvStatus::UserSpeaking: text = "聞き取り中"; dot = live; break;
+    case ConvStatus::Thinking: text = "応答待ち"; dot = busy; break;
+    case ConvStatus::ToolRunning: text = "ツール実行中"; dot = busy; break;
+    case ConvStatus::AgentWaiting: text = "エージェント待ち"; dot = busy; break;
+    case ConvStatus::Talking: text = "応答中"; dot = live; break;
+    case ConvStatus::Yielded: text = "音声再生中"; dot = canvas.color565(150, 150, 150); break;
+    case ConvStatus::Reconnecting: text = "再接続中"; dot = busy; break;
+    case ConvStatus::Error: text = "接続エラー"; dot = err; break;
+    }
+    if (text == nullptr) return;
+
+    const std::uint16_t white = canvas.color565(235, 235, 235);
+    const std::uint16_t black = canvas.color565(0, 0, 0);
+    canvas.setFont(&fonts::lgfxJapanGothic_12);
+    canvas.setTextSize(1);
+    const int text_w = canvas.textWidth(text);
+    constexpr int h = 16, pad = 4, dot_d = 6;
+    const int w = pad + dot_d + 3 + text_w + pad;
+    const int x = canvas_w - right - w;
+    const int y = top;
+
+    canvas.begin_group(x - 1, y - 1, w + 2, h + 2);
+    canvas.fillRoundRect(x, y, w, h, 3, black);
+    canvas.drawRoundRect(x, y, w, h, 3, dot);
+    canvas.fillCircle(x + pad + dot_d / 2, y + h / 2, dot_d / 2, dot);
+    canvas.setTextDatum(lgfx::textdatum_t::middle_left);
+    canvas.setTextColor(white, black);
+    canvas.drawString(text, x + pad + dot_d + 3, y + h / 2);
+    canvas.end_group();
+}
+
 void render_task_entry(void* arg)
 {
     auto& args = *static_cast<RenderTaskArgs*>(arg);
@@ -113,27 +186,39 @@ void render_task_entry(void* arg)
 
     int last_expression = -1;
     std::uint32_t last_balloon_version = 0;
+    std::uint32_t balloon_applied_version = 0; // version of the balloon the avatar is showing
     std::uint32_t last_face_config_version = 0;
     std::uint32_t last_face_bytecode_version = 0;
     std::string balloon_scratch;
     bool balloon_pending = false;
     bool ui_was_active = false;
+    bool last_muted = false;
 
     for (;;) {
         const std::uint32_t now_ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
 
-        // Either of the two on-device overlays (CoreS3 5-tab settings UI or
-        // AtomS3R minimal status screen) takes over the display while shown.
-        // Only one is ever initialized in a given boot, so at most one is
-        // active(). Both render lazily and return whether they repainted.
-        const bool ui_on = ui::active();
-        const bool atom_on = atom_status::active();
-        if (ui_on || atom_on) {
-            const bool repainted = ui_on ? ui::draw(canvas) : atom_status::draw(canvas);
-            if (repainted) {
+        // Camera session: the sprite compose + panel push is the dominant
+        // PSRAM bandwidth consumer, and the camera's EDMA writes its frame
+        // into a PSRAM fb — running both concurrently tears the captured
+        // image (bands of corrupt pixels; confirmed on hardware at RGB565's
+        // 2 B/px rate). Freeze the face for the ~1.5 s session.
+        if (state->i2c_quiesce.load(std::memory_order_acquire)) {
+            ui_was_active = true; // full repaint when the session ends
+            vTaskDelay(kPeriodTicks);
+            continue;
+        }
+
+        // A full-screen overlay (SoftAP QR screen > per-board settings UI —
+        // priority lives in screens::init) takes the panel over from the
+        // avatar. Canvas-based overlays render lazily and report whether
+        // they repainted (present only then); the AP screen paints the
+        // panel directly (M5GFX::qrcode isn't in the Canvas abstraction)
+        // and returns false so the stale canvas is never pushed over it.
+        if (screens::overlay_active()) {
+            if (screens::draw_overlay(canvas)) {
                 canvas.end_frame();
             }
-            ui_was_active = true;
+            ui_was_active = true; // force avatar full-repaint on exit
             vTaskDelay(kPeriodTicks);
             continue;
         }
@@ -167,27 +252,38 @@ void render_task_entry(void* arg)
             last_face_bytecode_version = face_bc_version;
         }
 
-        const int expr = args.state->expression.load(std::memory_order_relaxed);
+        // Mute badge appears/disappears with the flag; the direct (partial-
+        // update) strategy never repaints untouched pixels, so force a full
+        // repaint on each edge or the stale badge lingers after unmute.
+        const bool muted_now = state->speaker.muted.load(std::memory_order_relaxed);
+        if (muted_now != last_muted) {
+            last_muted = muted_now;
+            avatar.request_full_repaint();
+        }
+
+        const int expr = args.state->face.expression.load(std::memory_order_relaxed);
         if (expr != last_expression) {
             avatar.set_expression(static_cast<avatar::Expression>(expr));
             last_expression = expr;
         }
-        avatar.set_mouth_open(args.state->mouth_open.load(std::memory_order_relaxed));
-        avatar.set_gaze(args.state->gaze_target_h.load(std::memory_order_relaxed),
-                        args.state->gaze_target_v.load(std::memory_order_relaxed));
+        avatar.set_mouth_open(args.state->face.mouth_open.load(std::memory_order_relaxed));
+        avatar.set_mouth_form(args.state->face.mouth_form.load(std::memory_order_relaxed));
+        avatar.set_gaze(args.state->face.gaze_target_h.load(std::memory_order_relaxed),
+                        args.state->face.gaze_target_v.load(std::memory_order_relaxed));
 
         const std::uint32_t balloon_version = args.state->balloon_version();
         if (balloon_version != last_balloon_version) {
             if (args.state->balloon_visible()) {
                 std::uint32_t hold_ms = 0;
-                args.state->snapshot_balloon(balloon_scratch, hold_ms);
+                args.state->snapshot_balloon(balloon_scratch, hold_ms, balloon_applied_version);
                 avatar.set_balloon_text(balloon_scratch, hold_ms);
                 balloon_pending = true;
+                last_balloon_version = balloon_applied_version;
             } else {
                 avatar.clear_balloon();
                 balloon_pending = false;
+                last_balloon_version = balloon_version;
             }
-            last_balloon_version = balloon_version;
         }
 
         // avatar.tick() opens the frame (begin_frame) and draws the face;
@@ -195,10 +291,33 @@ void render_task_entry(void* arg)
         avatar.tick(now_ms, canvas);
 
         // Battery gauge overlay. Live from SharedState.
-        if (state->battery_gauge_enabled.load(std::memory_order_relaxed)) {
-            const int pct = state->battery_pct.load(std::memory_order_relaxed);
+        bool gauge_shown = false;
+        if (state->battery.gauge_enabled.load(std::memory_order_relaxed)) {
+            const int pct = state->battery.pct.load(std::memory_order_relaxed);
             if (pct >= 0) {
                 draw_battery_gauge(canvas, pct);
+                gauge_shown = true;
+            }
+        }
+
+        // Mute badge, below the battery gauge when both are up. Round
+        // panels (StopWatch) inset it to the inscribed square so it stays
+        // on the visible circle.
+        if (state->speaker.muted.load(std::memory_order_relaxed)) {
+            const int inset = args.circular_display
+                ? static_cast<int>(canvas_w * (1.0f - 0.70710678f) * 0.5f) + 4
+                : 6;
+            draw_mute_badge(canvas, inset, inset + (gauge_shown ? 22 : 0));
+        }
+
+        // Conversation phase badge, top-right (Conversation mode only).
+        {
+            const ConvStatus cs = state->conv.status.load(std::memory_order_relaxed);
+            if (cs != ConvStatus::Disabled) {
+                const int inset = args.circular_display
+                    ? static_cast<int>(canvas_w * (1.0f - 0.70710678f) * 0.5f) + 4
+                    : 6;
+                draw_conv_status(canvas, cs, static_cast<int>(canvas_w), inset, inset);
             }
         }
 
@@ -206,7 +325,10 @@ void render_task_entry(void* arg)
 
         if (balloon_pending && avatar.is_balloon_done()) {
             balloon_pending = false;
-            args.state->notify_balloon_complete();
+            // Completion of *this* balloon only: if the next one was set in the
+            // meantime (chunk subtitles), the notify is ignored and it gets applied
+            // on the next loop instead of being wiped.
+            args.state->notify_balloon_complete(balloon_applied_version);
         }
 
         // Use vTaskDelay (not vTaskDelayUntil) so the IDLE task on this core
@@ -219,7 +341,13 @@ void render_task_entry(void* arg)
 
 void start_render_task(RenderTaskArgs& args)
 {
-    xTaskCreatePinnedToCore(render_task_entry, "render", 8192, &args, 5, nullptr, 1);
+    // Stack in PSRAM: pure drawing into the PSRAM framebuffer + M5GFX push;
+    // touch/settings persistence happens on the main task (demo_loop), so
+    // this task never touches flash / NVS. Frees 8 KiB of internal RAM.
+    if (xTaskCreatePinnedToCoreWithCaps(render_task_entry, "render", 8192, &args, 5, nullptr, 1,
+                                        stackchan::kNoFlashTaskStackCaps) != pdPASS) {
+        ESP_LOGE(kTag, "xTaskCreate(render) failed");
+    }
 }
 
 } // namespace stackchan::app

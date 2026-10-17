@@ -11,6 +11,10 @@ on:
       # into _site/. Without this trigger the hosted settings page stays
       # stale when settings.html is the only file that changed.
       - 'tools/settings.html'
+      # Shared settings-page helpers, loaded by settings.html as a sibling
+      # <script src> — deployed next to it (and inlined into the firmware's
+      # settings_wifi.html at build time).
+      - 'tools/settings_common.js'
       # The avatar preview module (avatar_module.js) and standalone
       # avatar.html are built from these on every deploy; rebuild when the
       # source, the VM, the JS DSL compiler or the default DSL changes.
@@ -22,7 +26,14 @@ on:
       # inlined into avatar.html + settings_wifi.html via inject.mjs, so a
       # change to any of them must rebuild the Pages site.
       - 'assets/*.avdsl'
+      # HMM voice catalog: the .htsvoice files + voices.json manifest served
+      # for the on-device "サーバーから取得" install path (voice_fetch).
+      - 'assets/voices/**'
+      - 'assets/voices.json'
       - '.github/workflows/pages.yml'
+      # Release mirroring / versions.json generator.
+      - 'script/stage_pages_firmware.py'
+      - 'script/release_channels.py'
   release:
     types: [published]
   workflow_dispatch:
@@ -79,58 +90,49 @@ jobs:
               "default=assets/default_face.avdsl" \
               "omega=assets/omega_mouth.avdsl" \
               "aokko=assets/aokko_face.avdsl"
+          # Shared settings-page helpers — settings.html references this as
+          # a sibling <script src="settings_common.js">.
+          cp tools/settings_common.js _site/settings_common.js
           # Avatar preview module embedded by settings.html (built above).
           cp build/avatar_web/avatar_module.js _site/avatar_module.js
           # Standalone preview page (shell UI + canvas + DSL editor) — same
           # WASM blob inlined via SINGLE_FILE, no sibling asset deps.
           cp build/avatar_web/avatar.html _site/avatar.html
+          # HMM voice catalog for the on-device server-fetch install path:
+          #   _site/voices.json            (manifest the device proxies via /api/voices)
+          #   _site/voices/<id>.htsvoice   (voice_fetch downloads voices/<id>.htsvoice)
+          # Only staged when present so the repo can ship without bundled
+          # voices. .htsvoice files are license-clean (CC BY); attribution is
+          # in the manifest + the LICENSE_* files copied alongside.
+          if [ -d assets/voices ]; then
+            mkdir -p _site/voices
+            cp -a assets/voices/. _site/voices/
+          fi
+          if [ -f assets/voices.json ]; then
+            cp assets/voices.json _site/voices.json
+          fi
 
       - name: Stage release firmware ZIPs into _site/firmware/<tag>/
         env:
           GH_TOKEN: ${{ github.token }}
+        # Mirrors every published release's firmware-*.zip (plus the
+        # extracted per-board stackchan_idf.bin for release-fetch OTA) and
+        # writes two manifests:
+        #   _site/versions.json      stable releases only — what already
+        #                            deployed firmware reads via
+        #                            /api/release/versions (its settings page
+        #                            pre-selects the first entry as "latest",
+        #                            so pre-releases must never appear here)
+        #   _site/versions-all.json  every channel (alpha / beta / rc /
+        #                            stable) with a `channel` field; the Web
+        #                            Flasher and the settings pages filter it
+        #                            by the channel the user picked.
+        # Retention (script docstring has the details): stable >= v0.7.0;
+        # pre-releases only while no stable of the same or newer X.Y.Z
+        # exists. Keeps the site artifact under the 1 GB Pages limit.
         run: |
           set -euo pipefail
-          mkdir -p _site/firmware
-          tags_json=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
-                        --json tagName,isDraft,isPrerelease)
-          mapfile -t tags < <(echo "$tags_json" | jq -r '.[] | select(.isDraft|not) | .tagName')
-
-          # Per-tag JSON object. For each tag we stage every firmware-*.zip
-          # asset and classify it by board suffix in the filename:
-          #   firmware-vX.Y.Z-cores3.zip    → boards.cores3
-          #   firmware-vX.Y.Z-atoms3r.zip   → boards.atoms3r
-          #   firmware-vX.Y.Z-atoms3.zip    → boards.atoms3
-          #   firmware-vX.Y.Z-stopwatch.zip → boards.stopwatch
-          #   firmware-vX.Y.Z.zip           → boards.cores3 (legacy single-zip releases)
-          : > /tmp/per_tag.ndjson
-          for tag in "${tags[@]}"; do
-            assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-                     --jq '.assets[] | select(.name|test("^firmware-.*\\.zip$")) | .name')
-            if [ -z "$assets" ]; then
-              echo "[skip] $tag: no firmware ZIP asset"
-              continue
-            fi
-            dest="_site/firmware/$tag"
-            mkdir -p "$dest"
-            boards_json='{}'
-            while IFS= read -r asset; do
-              [ -z "$asset" ] && continue
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -D "$dest" --clobber
-              # Extract board suffix; legacy un-suffixed zips map to cores3.
-              base="${asset%.zip}"
-              suffix="${base##*-}"
-              case "$suffix" in
-                cores3|atoms3r|atoms3|stopwatch) board="$suffix" ;;
-                *)                              board="cores3" ;; # legacy fallback
-              esac
-              boards_json=$(echo "$boards_json" | jq --arg b "$board" --arg z "$asset" '.[$b] = $z')
-              echo "[ok] $tag/$board -> $dest/$asset"
-            done <<< "$assets"
-            echo "{\"tag\":\"$tag\",\"boards\":$boards_json}" >> /tmp/per_tag.ndjson
-          done
-
-          # versions.json: ordered list of {tag, boards: {cores3?, atoms3r?, atoms3?, stopwatch?}}.
-          jq -s '.' < /tmp/per_tag.ndjson > _site/versions.json
+          python3 script/stage_pages_firmware.py --repo "$GITHUB_REPOSITORY" --site _site
           echo "--- versions.json ---"
           cat _site/versions.json
           echo "--- _site/firmware ---"

@@ -11,6 +11,12 @@
 
 namespace stackchan::config {
 
+// Defined in settings_registry.hpp (which includes this header, so we only
+// forward-declare here to avoid the include cycle).
+namespace registry {
+struct SettingDescriptor;
+}
+
 // Realtime conversation backend. Selects which provider's WebSocket the
 // conversation task talks to, and which API key it picks up at boot.
 enum class Provider : std::uint8_t {
@@ -32,7 +38,23 @@ enum class OperationMode : std::uint8_t {
     MicLipSync   = 0,
     JttsRandom   = 1,
     Conversation = 2,
+    AsrLocal     = 3,  // オンデバイス ローカル音声 (esp-sr WakeNet)。cores3 + 内蔵マイク限定
+    EspNowRemote = 4,  // M5Stack 公式 Stack-chan 互換の ESP-NOW リモコン受信 (頭部を遠隔操作)。
+                       // WiFi は固定チャネル (AP 非接続) のため httpd/会話は起動しない。
+                       // CONFIG_STACKCHAN_ESPNOW_REMOTE_ENABLED の時のみ選択肢に出る。
+    EspNowSender = 5,  // 自機の現在姿勢を ESP-NOW で配信 (もう 1 台の Stack-chan が
+                       // EspNowRemote で受信するとミラーリングする)。頭部はローカルの
+                       // アイドル動作等が駆動する。同じく固定チャネル・httpd/会話なし。
 };
+
+// OperationMode の表示・選択に関する単一の情報源。オンデバイス設定 UI
+// (device_ui)、Atom ステータス オーバーレイ (atom_status)、その他どの画面でも
+// ラベル文字列・選択可能モード数・タップ循環順を共有する。AsrLocal は ASR
+// ビルド オプション (CONFIG_STACKCHAN_ASR_ENABLED) が有効な時のみ循環に含まれる。
+const char*   operation_mode_label(OperationMode m);  // 長い日本語ラベル (設定 UI 用)
+const char*   operation_mode_short(OperationMode m);  // 短いラベル (ステータス表示用)
+std::uint8_t  operation_mode_count();                 // 選択可能なモード数 (3 or 4)
+OperationMode next_operation_mode(OperationMode m);   // タップ循環の次モード
 
 // Output audio routing on boards that can host an M5 Module Audio (M144)
 // alongside an internal codec (currently CoreS3 = AW88298 internal,
@@ -68,6 +90,27 @@ enum class LipSyncMode : std::uint8_t {
     LevelMeter  = 1,
 };
 
+// WIRE-FORMAT CONTRACT: the four enums above cross external boundaries as
+// their numeric values — BLE characteristics (Provider / OperationMode /
+// AudioOutput / LipSyncMode are 1-byte reads/writes from the web UI), the
+// HTTP settings API, and the NVS u8 keys all carry the raw value. Never
+// reorder or renumber; append new entries at the end only.
+static_assert(static_cast<int>(Provider::OpenAi) == 0 &&
+              static_cast<int>(Provider::Gemini) == 1 &&
+              static_cast<int>(Provider::XiaoZhi) == 2,
+              "Provider numbering is a BLE/HTTP/NVS wire contract — append only");
+static_assert(static_cast<int>(OperationMode::MicLipSync) == 0 &&
+              static_cast<int>(OperationMode::JttsRandom) == 1 &&
+              static_cast<int>(OperationMode::Conversation) == 2,
+              "OperationMode numbering is a BLE/HTTP/NVS wire contract — append only");
+static_assert(static_cast<int>(AudioOutput::Auto) == 0 &&
+              static_cast<int>(AudioOutput::Internal) == 1 &&
+              static_cast<int>(AudioOutput::ModuleAudio) == 2,
+              "AudioOutput numbering is a BLE/HTTP/NVS wire contract — append only");
+static_assert(static_cast<int>(LipSyncMode::Brightness) == 0 &&
+              static_cast<int>(LipSyncMode::LevelMeter) == 1,
+              "LipSyncMode numbering is a BLE/HTTP/NVS wire contract — append only");
+
 struct DeviceConfig {
     std::string wifi_ssid;
     std::string wifi_password;
@@ -102,7 +145,7 @@ struct DeviceConfig {
     // JSON document carrying the user-tunable jtts babble parameters and
     // phrase list. The producer (BLE client) writes the raw JSON; the
     // consumer (main/speech.cpp) parses on startup. Empty → compile-time
-    // defaults. Capped at ~768 bytes plain text on the wire.
+    // defaults. Capped at ~960 bytes plain text on the wire.
     std::string jtts_config_json;
     // Conversation system prompt / persona for the OpenAI / Gemini backends
     // (XiaoZhi's server owns its own persona, so it's ignored there). Empty →
@@ -112,6 +155,11 @@ struct DeviceConfig {
     // (all providers), e.g. a Cloudflare Access service token in front of a
     // proxied endpoint. Newline-separated "Name: value" lines. Settable over Wi-Fi.
     std::string conv_extra_headers;
+    // Host-side agent (tools/stackchan-agent) the conversation's `ask_agent`
+    // tool delegates to: base URL such as "http://192.168.1.10:8787" (plain
+    // HTTP; LAN or Tailscale) and its bearer token. Empty URL = tool hidden.
+    std::string agent_url;
+    std::string agent_token;
     // Compact JSON describing the avatar face tuning (eye/eyebrow/mouth geometry
     // + face/background colours), as written by the settings UI's avatar editor.
     // Empty → built-in default face. Applied live over BLE and restored at boot.
@@ -121,6 +169,11 @@ struct DeviceConfig {
     // true for backwards compatibility with NVS contents that pre-date the flag.
     // Takes effect after the Apply reboot.
     bool battery_gauge_enabled = true;
+    // Play the startup arpeggio (C5–E5–G5) on boot — the quick speaker sanity
+    // check immediately after audio init. Defaults to true (= ships behaviour
+    // before the flag existed). Set to false for a silent boot. Takes effect
+    // after the Apply reboot.
+    bool startup_arpeggio_enabled = true;
     // Master servo enable. When false, the servo VM rail stays off at boot AND
     // the servo task is never spawned (i.e. the head stays completely silent
     // and limp). Distinct from SharedState::servo_enabled which is the runtime
@@ -160,6 +213,13 @@ struct DeviceConfig {
     // mouth response; users can dial down on noisier boards.
     std::uint16_t mic_lip_input_gain_pct = 200;
     std::uint16_t mic_lip_output_gain_pct = 100;
+    // Speaker output gain (integer percent, 0..200, 100 = factory default
+    // per board). Live-applied without reboot via Speaker.setVolume(); the
+    // sink also persists. 0 = mute. The actual M5Unified setVolume byte
+    // is computed as min(255, board_base_volume * pct / 100) so existing
+    // boards that already ship at 255 (StopWatch / Module Audio) just see
+    // no change at 100% and clip at 255 above that.
+    std::uint16_t speaker_volume_pct = 100;
     // Adaptive noise-floor AGC for the mic lip-sync envelope estimator.
     // When true (default), main/mic_lip_sync_task tracks the ambient
     // noise floor and rebases the mouth_open normalisation window on
@@ -178,12 +238,35 @@ struct DeviceConfig {
     // LevelMeter switches to a 5-step VU-meter rendering up the cat-ear
     // triangle (base pair lit first, apex last). See LipSyncMode above.
     LipSyncMode lip_sync_mode = LipSyncMode::Brightness;
+    // Conversation-status LED feedback (nekomimi). While a conversation is
+    // active the strip mirrors the top-right status badge: 待受中 keeps the
+    // normal led_mode look; the three groups below each pick a pattern +
+    // colour. pattern: 0 = normal (no override), 1 = solid, 2 = breath
+    // (fast), 3 = spin (chase around the strip), 4 = blink, 5 = mouth
+    // (brightness follows mouth_open). Colour is 0x00RRGGBB. All live.
+    bool led_conv_sync_enabled = true;
+    std::uint8_t led_conv_listen_pattern = 1;        // 聞き取り中
+    std::uint32_t led_conv_listen_color = 0x0040FF40u;
+    std::uint8_t led_conv_work_pattern = 3;          // 応答待ち / ツール実行中 / エージェント待ち
+    std::uint32_t led_conv_work_color = 0x002060FFu;
+    std::uint8_t led_conv_talk_pattern = 5;          // 応答中
+    std::uint32_t led_conv_talk_color = 0x00FF8000u;
     // Primary operation mode. See OperationMode above. Defaults to
     // Conversation so a fresh install keeps the historical behaviour
     // (the legacy openai_enabled / jtts_idle_enabled toggles also default
     // to true, and the migration path in config_store::load preserves any
     // explicit override the user already saved before this field existed).
     OperationMode operation_mode = OperationMode::Conversation;
+    // ESP-NOW モード (EspNowRemote 受信 / EspNowSender 送信) のプロビジョニング。
+    // 送受で一致必須の WiFi チャネル (1–13) と Receiver ID。ID の意味はロール依存:
+    //   - EspNowRemote(受信): 自機 ID。送信側 target-id が 0=broadcast か この値に
+    //     一致する時だけ姿勢を採用。
+    //   - EspNowSender(送信): 宛先 target-id (0=broadcast で全受信機がミラー)。
+    // Staged 設定なので反映は Apply(再起動)後。ESP-NOW モード中は httpd が
+    // 上がらないため、これらは別モードの設定画面 (BLE/Web/オンデバイス) で
+    // 事前設定してから ESP-NOW モードへ切り替える (公式のオンデバイス メニュー相当)。
+    std::uint8_t espnow_channel = 1;
+    std::uint8_t espnow_receiver_id = 1;
     // Audio output routing. Only meaningful when Module Audio is in play
     // (CoreS3 currently). Default Auto keeps existing devices on the
     // historical "probe → use whichever shows up" behaviour. Takes
@@ -198,6 +281,30 @@ struct DeviceConfig {
     // The nadenade stroke detector is independent of this flag and stays
     // active either way (it's a deliberate front→mid→back gesture).
     bool barge_in_enabled = false;
+    // Proximity reaction (CoreS3 LTR-553 sensor; ignored on boards without
+    // it). PS counts are reflected IR, 0..2047. Defaults were tuned by hand
+    // on 2026-09-24 with the front-end below (x64 gain, 100 mA, 15 pulses,
+    // 50 ms): ~200 with nothing in front, so near/far sit above that.
+    // (For reference, x16 / 8 pulses gave ~25 idle, ~40 at 10 cm, ~80 at
+    // 5 cm, 1500+ at contact.) near/far form a hysteresis pair (near > far);
+    // hold_ms is how long the reading must stay past a threshold before the
+    // state flips; cooldown_s throttles the reaction. All apply immediately.
+    bool proximity_enabled = true;
+    std::uint16_t proximity_near = 335;
+    std::uint16_t proximity_far = 240;
+    std::uint16_t proximity_hold_ms = 200;
+    std::uint8_t proximity_cooldown_s = 10;
+    // Sensor front-end (調整モード). Indices into the chip's value tables —
+    // see board::Ltr553Proximity::PsConfig for the meaning of each value.
+    // Defaults = the configuration the thresholds above were tuned with
+    // (x64 gain, 100 mA, 100 %, 60 kHz, 15 pulses, 50 ms).
+    std::uint8_t proximity_gain = 2;         // 0 x16, 1 x32, 2 x64
+    std::uint8_t proximity_led_freq = 3;     // 0..7 = 30..100 kHz
+    std::uint8_t proximity_led_duty = 3;     // 0..3 = 25..100 %
+    std::uint8_t proximity_led_current = 4;  // 0..4 = 5/10/20/50/100 mA
+    std::uint8_t proximity_pulses = 15;      // 1..15
+    std::uint8_t proximity_meas_rate = 0;    // 0..6 = 50..2000 ms, 7 = 10 ms
+    std::uint16_t proximity_offset = 0;      // 0..1023 subtracted from raw
     // Operator-configurable device name. Becomes the BLE advertising name AND
     // the source for the mDNS hostname (after RFC-1123 sanitization: lowercase
     // alphanumerics + hyphen). Empty → fall back to the autogenerated
@@ -374,6 +481,108 @@ using MicLipGainGetter = MicLipGain (*)();
 using MicLipGainSink = void (*)(const MicLipGain& gain);
 void set_mic_lip_gain_getter(MicLipGainGetter getter);
 void set_mic_lip_gain_sink(MicLipGainSink sink);
+
+// Speaker output volume: live u16 integer percent (0..200). BLE chr +
+// HTTP /api/speaker-volume. READ returns the current live value via
+// getter; WRITE applies through the sink which updates SharedState +
+// M5.Speaker.setVolume() + persists via save_speaker_volume.
+using SpeakerVolumeGetter = std::uint16_t (*)();
+using SpeakerVolumeSink   = void (*)(std::uint16_t pct);
+void set_speaker_volume_getter(SpeakerVolumeGetter getter);
+void set_speaker_volume_sink(SpeakerVolumeSink sink);
+
+// JTTS test-speak sink — UTF-8 (kana) bytes get spawned onto a worker
+// task that synthesises + plays through M5.Speaker. Used by the BLE
+// chr 0x2d and HTTP POST /api/jtts-say "speak this" buttons on the
+// settings pages so the user can audition jtts voicing without the
+// full MCP token path /mcp/say requires.
+using JttsSayKanaSink = void (*)(std::string_view kana);
+void set_jtts_say_kana_sink(JttsSayKanaSink sink);
+
+// sanoTTS-jp weights over BLE (chr 0x2f, encrypted R/W). READ returns the
+// status JSON ({"loaded","stored","capacity","fetch":{...}}); WRITE takes a
+// command JSON ({"op":"fetch","release":"v1.1.0","file":"..."} /
+// {"op":"clear"}). The device fetches the blob itself over its Wi-Fi STA
+// link from the official GitHub Releases, so the phone needs no internet.
+// Same job + JSON as HTTP /api/sanotts*. The sink returns nullptr on
+// accept, else an error string (the write then fails at the ATT level).
+// Proximity sensor live reading for BLE chr 0x30 (CoreS3 LTR-553). Plain
+// function pointer (no allocation on the NimBLE host task).
+struct ProximityStatus {
+    bool available = false;
+    bool near = false;
+    bool saturated = false;
+    std::uint16_t raw = 0;
+};
+using ProximityStatusGetter = ProximityStatus (*)();
+void set_proximity_status_getter(ProximityStatusGetter getter);
+
+using SanoTtsStatusGetter = std::string (*)();
+using SanoTtsCommandSink  = const char* (*)(std::string_view json);
+void set_sanotts_status_getter(SanoTtsStatusGetter getter);
+void set_sanotts_command_sink(SanoTtsCommandSink sink);
+
+// Dance trigger shared by both settings transports (HTTP /api/dance/*, BLE chr)
+// and the on-device UI. cmd: 1=start, 2=stop; id selects the dance (0 today).
+// The application registers the sink; it pokes SharedState.dance for the engine.
+using DanceControlSink = void (*)(std::uint8_t cmd, std::uint8_t id);
+
+// Dance data upload sink — HTTP POST /api/dance/upload raw blob body. The
+// application persists it (dance_storage). Returns true on accept.
+using DanceDataSink = bool (*)(const std::uint8_t* data, std::size_t len);
+
+// LT timekeeper live state — served by HTTP `GET /api/lt/status`. The
+// application registers a getter that snapshots SharedState.lt; the transport
+// never touches the timer itself. remaining_s is signed (negative = overtime).
+struct LtStateView {
+    bool active = false;
+    std::int32_t remaining_s = 0;
+    std::uint16_t total_s = 0;
+};
+using LtStateGetter = LtStateView (*)();
+
+// Application hooks shared by BOTH settings transports (the BLE GATT service
+// here and the HTTP service in wifi_config_service). main builds this once at
+// boot and hands the same struct to config::set_settings_hooks and
+// wifi_config::set_settings_hooks, so each hook is written once instead of
+// once per transport. nullptr fields unregister, same as the individual
+// setters (which remain and are what the fan-out calls internally).
+// face_config / lt_config are consumed by the BLE fan-out only — the HTTP
+// service has no face-config route and wires its LT sink through the MCP
+// registration path.
+struct SettingsHooks {
+    FaceConfigSink face_config = nullptr;
+    LtConfigSink lt_config = nullptr;
+    ServoRangeModeSink servo_range_mode = nullptr;
+    ServoPositionsGetter servo_positions = nullptr;
+    AudioMetricsJsonGetter audio_metrics = nullptr;
+    LedStateGetter led_state_get = nullptr;
+    LedStateSink led_state_set = nullptr;
+    MicLipGainGetter mic_lip_gain_get = nullptr;
+    MicLipGainSink mic_lip_gain_set = nullptr;
+    SpeakerVolumeGetter speaker_volume_get = nullptr;
+    SpeakerVolumeSink speaker_volume_set = nullptr;
+    // Mirrors board::BoardKind; surfaced read-only so the web UIs can hide
+    // sections that don't apply to the running hardware.
+    std::uint8_t board_kind = 0;
+};
+
+// Register every hook in one call (BLE transport). Equivalent to calling the
+// individual setters below plus set_board_kind.
+void set_settings_hooks(const SettingsHooks& hooks);
+
+// --- Generic immediate-apply notification (settings redesign, 案C) ----------
+// One hook for ALL settings that take effect at runtime, replacing the per-
+// setting bespoke sinks. Any transport, after an immediate write (in-RAM
+// config updated + persisted via store::save_one), calls notify_config_change
+// once; the registered hook switches on descriptor.id to reconfigure the right
+// subsystem (SharedState store / cache update). Adding an immediate setting
+// becomes one `case` in the hook instead of plumbing across 4-5 files.
+// See docs/settings-redesign-research.md.
+using ConfigChangeHook = void (*)(const registry::SettingDescriptor& d,
+                                  const DeviceConfig& live);
+void set_config_change_hook(ConfigChangeHook hook);
+void notify_config_change(const registry::SettingDescriptor& d, const DeviceConfig& live);
 
 // Avatar face bytecode live-apply sink — fires after a complete `.avbc` has
 // arrived over BLE chr 0x21 (op=commit) and has been validated + persisted

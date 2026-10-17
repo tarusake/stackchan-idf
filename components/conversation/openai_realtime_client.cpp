@@ -120,6 +120,8 @@ public:
         }
         config_ = config;
         output_is_ulaw_ = (config_.output_sample_rate_hz == kG711SampleRate);
+        tx_evicted_total_.store(0, std::memory_order_relaxed);
+        last_evict_log_ms_ = 0;
 
         const std::size_t rx_cap = static_cast<std::size_t>(CONFIG_STACKCHAN_CONV_WS_RX_BUFFER);
         rx_buffer_ = static_cast<char*>(heap_caps_malloc(rx_cap, MALLOC_CAP_SPIRAM));
@@ -253,7 +255,7 @@ public:
                 ESP_LOGW(kTag, "audio tx queue stuck; dropping chunk");
                 return tl::unexpected{ConversationError::SendFailed};
             }
-            ESP_LOGW(kTag, "audio tx queue full; evicted oldest chunk");
+            note_tx_eviction();
         }
         return {};
     }
@@ -289,6 +291,32 @@ public:
         return {};
     }
 
+    tl::expected<void, ConversationError> push_text(std::string_view text)
+    {
+        std::lock_guard lock{send_mutex_};
+        if (client_ == nullptr || !esp_websocket_client_is_connected(client_)) {
+            return tl::unexpected{ConversationError::NotConnected};
+        }
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "type", "conversation.item.create");
+        cJSON* item = cJSON_AddObjectToObject(root, "item");
+        cJSON_AddStringToObject(item, "type", "message");
+        cJSON_AddStringToObject(item, "role", "user");
+        cJSON* content = cJSON_AddArrayToObject(item, "content");
+        cJSON* part = cJSON_CreateObject();
+        cJSON_AddStringToObject(part, "type", "input_text");
+        cJSON_AddStringToObject(part, "text", std::string{text}.c_str());
+        cJSON_AddItemToArray(content, part);
+        const bool item_ok = send_json(root);
+        cJSON_Delete(root);
+        if (!item_ok) return tl::unexpected{ConversationError::SendFailed};
+        cJSON* resp = cJSON_CreateObject();
+        cJSON_AddStringToObject(resp, "type", "response.create");
+        const bool resp_ok = send_json(resp);
+        cJSON_Delete(resp);
+        return resp_ok ? tl::expected<void, ConversationError>{} : tl::unexpected{ConversationError::SendFailed};
+    }
+
     tl::expected<void, ConversationError> cancel_response()
     {
         std::lock_guard lock{send_mutex_};
@@ -320,8 +348,28 @@ public:
 
     ConversationState state() const { return state_.load(std::memory_order_relaxed); }
 
+    std::uint32_t tx_evicted_chunks() const { return tx_evicted_total_.load(std::memory_order_relaxed); }
+
 private:
     // ---- lifecycle ---------------------------------------------------------
+
+    // Count a mic-uplink eviction and emit at most one warning per
+    // kEvictLogIntervalMs — under sustained congestion push_audio evicts on
+    // every chunk, and a per-chunk ESP_LOGW floods the serial log. The
+    // cumulative total is published per turn via tx_evicted_chunks(). Runs
+    // only on the push_audio caller's task, so last_evict_log_ms_ needs no
+    // synchronisation; the total is atomic because it is read cross-task.
+    void note_tx_eviction()
+    {
+        static constexpr std::uint32_t kEvictLogIntervalMs = 5000;
+        const std::uint32_t total = tx_evicted_total_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint32_t now_ms = static_cast<std::uint32_t>(esp_timer_get_time() / 1000);
+        if (last_evict_log_ms_ == 0 || now_ms - last_evict_log_ms_ >= kEvictLogIntervalMs) {
+            ESP_LOGD(kTag, "audio tx queue full; evicting oldest chunks (%u evicted this session)",
+                     static_cast<unsigned>(total));
+            last_evict_log_ms_ = now_ms;
+        }
+    }
 
     void teardown()
     {
@@ -444,9 +492,10 @@ private:
                      static_cast<unsigned long>(audio_seq_),
                      static_cast<unsigned long>(dt), n, send_rc);
         } else if (dt >= 100 || (audio_seq_ % 100) == 1) {
-            // Light periodic / slow-send heartbeat.
+            // Debug-only heartbeat — per-send lines flood the log on a
+            // congested uplink; aggregates live in the per-turn metrics.
             const UBaseType_t queued = uxQueueMessagesWaiting(audio_tx_queue_);
-            ESP_LOGI(kTag, "audio send seq=%lu dt=%lums queued=%u",
+            ESP_LOGD(kTag, "audio send seq=%lu dt=%lums queued=%u",
                      static_cast<unsigned long>(audio_seq_),
                      static_cast<unsigned long>(dt),
                      static_cast<unsigned>(queued));
@@ -561,7 +610,10 @@ private:
         }
         const int rc = esp_websocket_client_send_text(client_, text, std::strlen(text), kSendTimeout);
         cJSON_free(text);
-        return rc >= 0;
+        // rc==0 means the poll_write timed out (nothing sent). Serialized JSON
+        // is always non-empty here, so only rc>0 is a real success — treating 0
+        // as success would silently drop tool results and hang the turn.
+        return rc > 0;
     }
 
     // ---- outbound: session.update -----------------------------------------
@@ -848,6 +900,10 @@ private:
     // Audio tx pipeline: push_audio() enqueues PSRAM-resident AudioChunks
     // here, sender_loop() drains them and feeds esp_websocket_client_send_text.
     QueueHandle_t audio_tx_queue_{nullptr};
+    // Session-cumulative eviction count, read cross-task by
+    // tx_evicted_chunks() → conv-task metrics.
+    std::atomic<std::uint32_t> tx_evicted_total_{0};
+    std::uint32_t last_evict_log_ms_{0}; // note_tx_eviction rate limiter; 0 = never logged
     TaskHandle_t sender_task_{nullptr};
     std::atomic<bool> sender_should_exit_{false};
 
@@ -865,6 +921,11 @@ OpenAiRealtimeClient::~OpenAiRealtimeClient() = default;
 void OpenAiRealtimeClient::set_event_callback(EventCallback cb)
 {
     impl_->set_event_callback(std::move(cb));
+}
+
+std::uint32_t OpenAiRealtimeClient::tx_evicted_chunks() const
+{
+    return impl_->tx_evicted_chunks();
 }
 
 tl::expected<void, ConversationError> OpenAiRealtimeClient::start(const ConversationConfig& config)
@@ -893,6 +954,11 @@ tl::expected<void, ConversationError> OpenAiRealtimeClient::submit_tool_result(s
                                                                                std::string_view output_json)
 {
     return impl_->submit_tool_result(call_id, output_json);
+}
+
+tl::expected<void, ConversationError> OpenAiRealtimeClient::push_text(std::string_view text)
+{
+    return impl_->push_text(text);
 }
 
 tl::expected<void, ConversationError> OpenAiRealtimeClient::cancel_response()

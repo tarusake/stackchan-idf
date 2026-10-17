@@ -6,9 +6,12 @@
 #include "dis.hpp"
 #include "gatt_settings.hpp"
 
+#include "sdkconfig.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 #include <esp_log.h>
 #include <esp_mac.h>
@@ -31,6 +34,68 @@
 extern "C" void ble_store_config_init(void);
 
 namespace stackchan::config {
+
+// --- OperationMode 表示・選択ヘルパ (単一の情報源) -----------------------
+const char* operation_mode_label(OperationMode m)
+{
+    switch (m) {
+    case OperationMode::MicLipSync:   return "マイクリップシンク";
+    case OperationMode::JttsRandom:   return "JTTSランダム発話";
+    case OperationMode::Conversation: return "会話応答";
+    case OperationMode::AsrLocal:     return "ローカル音声認識";
+    case OperationMode::EspNowRemote: return "ESP-NOWリモコン";
+    case OperationMode::EspNowSender: return "ESP-NOW姿勢配信";
+    }
+    return "?";
+}
+
+const char* operation_mode_short(OperationMode m)
+{
+    switch (m) {
+    case OperationMode::MicLipSync:   return "mic";
+    case OperationMode::JttsRandom:   return "jtts";
+    case OperationMode::Conversation: return "conv";
+    case OperationMode::AsrLocal:     return "asr";
+    case OperationMode::EspNowRemote: return "enow";
+    case OperationMode::EspNowSender: return "esnd";
+    }
+    return "?";
+}
+
+// 選択可能モードの順序付きリスト (単一の情報源)。AsrLocal / EspNowRemote は
+// それぞれのビルド オプションが有効な時のみ含める。tap 循環と選択数は
+// 「有効なモードの並び」を辿るので、途中のモードが無効でも番号に穴が
+// 開かない (単純な modulo だと ASR 無効 + ESP-NOW 有効で 3 番を踏む)。
+namespace {
+constexpr OperationMode kSelectableModes[] = {
+    OperationMode::MicLipSync,
+    OperationMode::JttsRandom,
+    OperationMode::Conversation,
+#if defined(CONFIG_STACKCHAN_ASR_ENABLED)
+    OperationMode::AsrLocal,
+#endif
+#if defined(CONFIG_STACKCHAN_ESPNOW_REMOTE_ENABLED)
+    OperationMode::EspNowRemote,
+    OperationMode::EspNowSender,
+#endif
+};
+}  // namespace
+
+std::uint8_t operation_mode_count()
+{
+    return static_cast<std::uint8_t>(std::size(kSelectableModes));
+}
+
+OperationMode next_operation_mode(OperationMode m)
+{
+    const auto n = std::size(kSelectableModes);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (kSelectableModes[i] == m) {
+            return kSelectableModes[(i + 1) % n];
+        }
+    }
+    return kSelectableModes[0];  // 現在値が無効モード → 先頭へ寄せる
+}
 
 namespace {
 
@@ -411,14 +476,74 @@ void set_mic_lip_gain_sink(MicLipGainSink sink)
     gatt::set_mic_lip_gain_sink(sink);
 }
 
+void set_speaker_volume_getter(SpeakerVolumeGetter getter)
+{
+    gatt::set_speaker_volume_getter(getter);
+}
+
+void set_speaker_volume_sink(SpeakerVolumeSink sink)
+{
+    gatt::set_speaker_volume_sink(sink);
+}
+
+void set_jtts_say_kana_sink(JttsSayKanaSink sink)
+{
+    gatt::set_jtts_say_kana_sink(sink);
+}
+
+void set_sanotts_status_getter(SanoTtsStatusGetter getter)
+{
+    gatt::set_sanotts_status_getter(getter);
+}
+
+void set_proximity_status_getter(ProximityStatusGetter getter)
+{
+    gatt::set_proximity_status_getter(getter);
+}
+
+void set_sanotts_command_sink(SanoTtsCommandSink sink)
+{
+    gatt::set_sanotts_command_sink(sink);
+}
+
 void set_board_kind(std::uint8_t kind)
 {
     gatt::set_board_kind(kind);
 }
 
+void set_settings_hooks(const SettingsHooks& hooks)
+{
+    gatt::set_face_config_sink(hooks.face_config);
+    gatt::set_lt_config_sink(hooks.lt_config);
+    gatt::set_servo_range_mode_sink(hooks.servo_range_mode);
+    gatt::set_servo_positions_getter(hooks.servo_positions);
+    gatt::set_audio_metrics_getter(hooks.audio_metrics);
+    gatt::set_led_state_getter(hooks.led_state_get);
+    gatt::set_led_state_sink(hooks.led_state_set);
+    gatt::set_mic_lip_gain_getter(hooks.mic_lip_gain_get);
+    gatt::set_mic_lip_gain_sink(hooks.mic_lip_gain_set);
+    gatt::set_speaker_volume_getter(hooks.speaker_volume_get);
+    gatt::set_speaker_volume_sink(hooks.speaker_volume_set);
+    gatt::set_board_kind(hooks.board_kind);
+}
+
 void notify_battery(int millivolts, int milliamps, int percent)
 {
     gatt::set_battery(millivolts, milliamps, percent);
+}
+
+namespace {
+ConfigChangeHook g_change_hook = nullptr;
+}
+
+void set_config_change_hook(ConfigChangeHook hook)
+{
+    g_change_hook = hook;
+}
+
+void notify_config_change(const registry::SettingDescriptor& d, const DeviceConfig& live)
+{
+    if (g_change_hook != nullptr) g_change_hook(d, live);
 }
 
 } // namespace stackchan::config

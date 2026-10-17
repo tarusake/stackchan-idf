@@ -147,5 +147,95 @@ PY32 0x6F へのアクセス) が走ると 数十分〜数時間で発生する�
 
 ---
 
-## 3. (将来用) ここに追記してください
+## 3. USB-JTAG 接続中のパニックで再起動せず「ゾンビ」化 (対策済み)
+
+**症状**: アイドル発話・顔アニメ・サーボが止まるが HTTP は応答する。
+吹き出しが出ず、`heap:` ログも止まる。電源再投入で復帰。
+
+**発生履歴**: 2026-09-16〜17 CoreS3。USB-C を PC に繋いだまま運用中に 3 回。
+繋いでいないときは代わりに再起動 (TG1WDT_SYS_RST) として現れていた。
+
+**確認した状態 (OpenOCD で無停止アタッチ)**: CPU1 が ROM の起動待ちループ、
+CPU0 は正常、TIMG0/TIMG1/RTC の全 WDT が無効、`pxCurrentTCBs[1]` = render、
+`balloon_in_flight` = true (吹き出し完了コールバックは render 側なので永久に来ない)。
+
+**原因**: `CONFIG_ESP_DEBUG_OCDAWARE=y` (IDF 既定)。パニックハンドラは
+`esp_cpu_dbgr_is_attached()` が真だと WDT を全部止め、他コアを stall し、
+ブレークポイントを仕掛けて**復帰する** (再起動しない)。USB-JTAG が PC に
+列挙されているだけでこの経路に入る。元のパニックは状況証拠から CPU1 の
+割り込み WDT (render 実行中)。
+
+**対策**: `CONFIG_ESP_DEBUG_OCDAWARE=n` で常に再起動させる。あわせて
+espcoredump をフラッシュ (ADR-001 exttab の `coredump` 64 KiB) に保存し、
+起動時ログと `GET /api/coredump` で前回パニックの要約 (タスク名 / PC /
+原因 / バックトレース) を取れるようにした。**元のパニックの根本原因は未解決**
+— 次回発生時に `/api/coredump` の PC / バックトレースを addr2line で解析する。
+
+## 4. v0.13.0〜v0.14.0 のリリース版 Recovery は OTA 取得ができない (対策済み)
+
+**症状**: BLE / Wi-Fi どちらの設定画面からリリースを選んでも、Main が Recovery へ
+再起動した後に `release-fetch failed before receiving — returning to main` で
+元のファームウェアに戻る。
+
+**原因**: GitHub Pages のカスタムドメインは `https://ciniml.github.io/...` への
+要求を **`http://`**www.fugafuga.org への 301 で返す。ESP-IDF v5.5.5 以降の
+`esp_http_client_set_redirection()` はこの https→http リダイレクトを
+`ESP_ERR_HTTP_REDIRECT_DOWNGRADE` で拒否する (CI は `release-v5.5` ブランチ先端で
+ビルドしていたため該当、手元の 5.5.4 では再現しなかった)。
+
+**対策**: `https_fetch.cpp` で Location ヘッダを HTTP イベントで捕捉し、自前で
+https へ昇格して `esp_http_client_set_url()` で再接続する (set_redirection 不使用)。
+ローカル / CI とも IDF を **v5.5.5 タグに固定**。
+
+**注意**: Recovery は OTA で更新されないため、上記バージョンのリリース版を
+Web flasher で入れた機体は、修正版を **もう一度 USB (Web flasher) で書き込む**
+必要がある。それ以降は OTA が使える。
+
+## 5. AtomNyan のネコミミ LED が v0.12.0〜v0.14.1 で壊れる (対策済み)
+
+**症状**: 1 個目の LED だけ黄色で高輝度に光り、残りが消灯。`led` タスクは生きていて
+`led_strip_refresh` も成功する。v0.11.0 までは正常。
+
+**原因**: ネコミミの WS2812 データ線 GPIO 38 は Atomic ECHO BASE の I2C SDA と
+共用。M5Unified はコーデック (ES8311) を叩くたびに M5GFX の
+`i2c_temporary_switcher_t` で I2C1 を GPIO 38/39 に一時的に載せ替え、終わったら
+`pin_backup_t` でピン設定を元に戻す。この復元が動かなくなった直接の原因は
+**リポジトリ内に M5GFX が 2 コピーあり、ヘッダとコードで版が食い違う ABI 不整合**:
+- M5Unified / board / main は include 順で先に来る submodule `components/M5GFX`
+  (0.2.23) の**ヘッダ**でコンパイルされる。
+- リンクされる**コード**はほぼ全て managed component `m5stack/m5gfx` (M5Unified の
+  idf_component.yml が要求。dependencies.lock が gitignore だったので CI は毎回
+  最新: v0.12.0 で 0.2.28、以降 0.2.29) 側。
+- 0.2.27 以降は `pin_backup_t` に `_gpio_out` が増えて構造体サイズが変わり、0.2.23
+  レイアウトで確保した `i2c_temporary_switcher_t` を 0.2.28 のコードが操作する。
+  実機ログでは restore 時に `_backuped=76 _need_reinit=40` というゴミ値が出て復元が
+  スキップされ、GPIO 38 が I2C (オープンドレインの素の GPIO) のまま残る。
+- 0.2.24〜0.2.26 はレイアウト互換だったため偶然無事。手元は lock が 0.2.23 だった。
+M5GFX 上流のバグではない (上流への報告は不要)。
+
+**確認方法**: IDF は関係ない (v0.12.0 のソースを IDF v5.5.5 でビルドしても再現)。
+現行ソースを m5gfx 0.2.27〜0.2.29 でビルドすると `nekomimi-led: GPIO 38 was
+re-configured (sig lost, pad open-drain)` が出る (0.2.24〜0.2.26 では出ない)。
+OpenOCD 経由の GPIO レジスタ読み書きは CPU 側の実態と一致しないので、この
+切り分けには使えない。
+
+**対策 (v0.14.2)**:
+- `NekomimiLedStrip::show()` の先頭で GPIO 38 の出力信号 (RMT) とパッド設定を
+  毎フレーム確認し、崩れていれば復元する (`restore_pin_routing`)。
+- `main/idf_component.yml` で `m5stack/m5gfx` を submodule と同じ `==0.2.23` に固定
+  (ヘッダとコードの版を一致させる対症療法)。
+- `dependencies.lock` をコミット対象にし、CI とローカルで managed component の
+  解決結果を一致させる (`.gitignore` から除外)。
+
+**根本対策 (実施済み, 2026-09-18)**: M5GFX を 1 コピーにした。submodule を
+`third_party/m5gfx` (components/ の外 = 自動検出されない) へ移し、
+`main/idf_component.yml` の `m5stack/m5gfx` を `override_path: ../third_party/m5gfx`
+でそこへ向ける。M5Unified (`m5gfx` を REQUIRES) も board / avatar / avatar_vm / main
+も同じソースのヘッダ・コードになり、リンクマップにも `libm5gfx.a` しか現れない。
+版更新は submodule の更新だけで済む。component manager は lock のローカル
+パスを絶対パスで書き戻すので、`make build` / `make set-target` の後に
+`make normalize-lock` で `third_party/m5gfx` の相対形に戻している (相対形のまま
+構成が通ることは確認済み)。
+
+## 6. (将来用) ここに追記してください
 

@@ -502,6 +502,9 @@
     <option value="2">会話応答 (Conversation)</option>
     <option value="1">JTTS ランダム発話 (JttsRandom)</option>
     <option value="0">マイクでリップシンク (MicLipSync)</option>
+    <option value="3">ローカル音声認識 (AsrLocal)</option>
+    <option value="4">ESP-NOW リモコン受信 (EspNowRemote)</option>
+    <option value="5">ESP-NOW 姿勢配信 (EspNowSender)</option>
   </select>
 
   <label for="ssid">Wi-Fi SSID</label>
@@ -594,6 +597,12 @@
       <div class="av-row"><label for="av-cheek-oy">ほっぺ 縦オフセット</label>
         <input type="range" id="av-cheek-oy" min="-40" max="40" step="1" value="0">
         <span class="av-val" id="av-cheek-oy-v">0</span></div>
+      <div class="av-row"><label for="av-acc-0">アクセサリ 1 (首輪と鈴)</label>
+        <input type="checkbox" id="av-acc-0"></div>
+      <div class="av-row"><label for="av-acc-1">アクセサリ 2〜8 (DSL 用の予備スロット)</label>
+        <span style="display:flex;gap:0.35rem;flex-wrap:wrap">
+          <input type="checkbox" id="av-acc-1" title="accessory_1"><input type="checkbox" id="av-acc-2" title="accessory_2"><input type="checkbox" id="av-acc-3" title="accessory_3"><input type="checkbox" id="av-acc-4" title="accessory_4"><input type="checkbox" id="av-acc-5" title="accessory_5"><input type="checkbox" id="av-acc-6" title="accessory_6"><input type="checkbox" id="av-acc-7" title="accessory_7">
+        </span></div>
       <div class="av-row"><label for="av-col-face">顔の色</label>
         <input type="color" id="av-col-face" value="#ffffff"></div>
       <div class="av-row"><label for="av-col-bg">背景色</label>
@@ -633,6 +642,48 @@
 
   <!-- ===== 音声 ===== -->
   <section class="tab-panel" data-tab="audio">
+    <div id="speaker-volume-section">
+      <h2 class="section-title">スピーカー音量</h2>
+      <p class="hint" style="margin-bottom:0.5rem">
+        内蔵 / Module Audio / Atomic Echo Base すべての出力に効きます。
+        スライダーを動かすと <strong>即時反映</strong> + 自動保存 (再起動不要)。
+        100% = ボード ごとの工場既定値、200% でブースト (内部 master volume
+        を 2 倍にして 255 で飽和)。
+      </p>
+      <label for="speaker-volume">音量 <span id="speaker-volume-value">100</span> %</label>
+      <input type="range" id="speaker-volume" min="0" max="200" step="5" value="100" style="width:100%">
+    </div>
+
+    <div id="jtts-say-section">
+      <h2 class="section-title">jtts 試し発話</h2>
+      <p class="hint" style="margin-bottom:0.5rem">
+        ひらがな / カタカナで入力して「話す」ボタンを押すと jtts で読み上げます。
+        漢字や英字は変換されないので、フリガナを直接入力してください。
+        音量や音声出力の確認に便利。
+      </p>
+      <input type="text" id="jtts-say-text" maxlength="64" placeholder="（例）こんにちは すたっくちゃん です">
+      <button type="button" id="btn-jtts-say" class="primary" disabled style="margin-top:0.5rem">話す</button>
+    </div>
+
+    <div id="sanotts-section">
+      <h2 class="section-title">sanoTTS-jp 音声モデル</h2>
+      <p class="hint" style="margin-bottom:0.5rem">
+        機体が自分の Wi-Fi で公式 GitHub Releases (ayutaz/sanoTTS-jp) から重みを取得して保存します。
+        モデルの利用条件 (LICENSE-MODEL.md) は利用者が確認してください。
+        取得済みなら sanoTTS が優先して使われます。ファイルからの書き込みは Wi-Fi 設定画面で行えます。
+      </p>
+      <div id="sanotts-status" class="hint" style="margin-bottom:0.5rem">—</div>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center">
+        <input type="text" id="sanotts-release" value="v1.1.0" placeholder="release tag" style="flex:0 1 6rem">
+        <input type="text" id="sanotts-file" value="saanotts-jp-v4-int8.bin" placeholder="asset file" style="flex:1 1 12rem">
+      </div>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.5rem">
+        <button type="button" id="btn-sanotts-fetch" class="primary" disabled>取得して保存</button>
+        <button type="button" id="btn-sanotts-refresh" disabled>状態を更新</button>
+        <button type="button" id="btn-sanotts-clear" disabled>削除</button>
+      </div>
+    </div>
+
     <div id="audio-output-section">
       <h2 class="section-title">音声出力</h2>
       <p class="hint">
@@ -693,6 +744,25 @@
         <option value="male">Male (低め)</option>
       </select>
 
+      <label for="jtts-synth">合成方式</label>
+      <select id="jtts-synth">
+        <option value="v2">標準 (v2 — 声門波 + カスケード)</option>
+        <option value="classic">クラシック (旧方式 — ブザー声)</option>
+      </select>
+
+      <label for="jtts-engine">エンジン</label>
+      <select id="jtts-engine">
+        <option value="auto">自動 (sanoTTS &gt; HMM ボイス &gt; 音声 DB &gt; フォルマント)</option>
+        <option value="sano">sanoTTS-jp (重み必須、無ければフォールバック)</option>
+        <option value="hmm">HMM 合成 (ボイス必須、無ければフォールバック)</option>
+        <option value="unit">単位連結 (DB 必須、無ければフォルマント)</option>
+        <option value="formant">フォルマント合成のみ</option>
+      </select>
+      <label for="jtts-halftone">HMM ピッチシフト [半音]</label>
+      <input type="number" id="jtts-halftone" min="-12" max="12" step="0.5" placeholder="0">
+      <p class="hint">HMM ボイス (.htsvoice) / 単位連結 音声 DB (.jvox) のアップロードは WiFi 設定ページから行えます。</p>
+      <p class="hint">音声エンジン (hts_engine, Modified BSD) と配布ボイスの帰属表示: <a href="./licenses.html" target="_blank" rel="noopener">ライセンス / 帰属表示</a></p>
+
       <div class="grid2">
         <div>
           <label for="jtts-f0">ピッチ F0 (Hz)</label>
@@ -722,7 +792,22 @@
           <label for="jtts-vibratoc">ビブラート depth (cents)</label>
           <input type="number" id="jtts-vibratoc" min="0" max="200" step="1" placeholder="0">
         </div>
+        <div>
+          <label for="jtts-oq">声門開大比 (やわらかさ)</label>
+          <input type="number" id="jtts-oq" min="0.35" max="0.85" step="0.01" placeholder="0.56">
+        </div>
+        <div>
+          <label for="jtts-tilt">高域減衰 tilt (dB)</label>
+          <input type="number" id="jtts-tilt" min="0" max="24" step="1" placeholder="0">
+        </div>
+        <div>
+          <label for="jtts-bwscale">帯域幅倍率 (鳴き抑え)</label>
+          <input type="number" id="jtts-bwscale" min="0.7" max="2.0" step="0.05" placeholder="1.00">
+        </div>
       </div>
+      <p class="hint" style="margin-top:0.25rem">
+        やわらかめの目安: 開大比 0.65–0.75 / tilt 6–12 dB / 帯域幅 1.2–1.5
+        (+息成分 0.1–0.25)。いずれも v2 方式で有効 (帯域幅はクラシックでも有効)。</p>
 
       <label for="jtts-phrases" style="margin-top:0.75rem">アイドル時の発話フレーズ (一行 1 つ)</label>
       <p style="font-size:0.8rem;color:#888;margin:0.2rem 0">
@@ -730,6 +815,14 @@
         (漢字は発声時に無視されます)。<code>|</code> を省くと表示と読みが同じになります。
         例: <code>こんにちは | こんにちわ</code></p>
       <textarea id="jtts-phrases" rows="6" placeholder="こんにちは | こんにちわ&#10;スタックチャンです | すたっくちゃんです&#10;やっほー"></textarea>
+      <label for="jtts-phrase-order">発話の順序</label>
+      <select id="jtts-phrase-order">
+        <option value="random">ランダム (毎回どれかを選ぶ)</option>
+        <option value="sequential">連続 (上の行から順に、最後まで行ったら先頭へ)</option>
+      </select>
+      <label for="jtts-prox-phrases" style="margin-top:0.75rem">近接時の発話フレーズ (一行 1 つ、CoreS3)</label>
+      <p class="hint" style="margin:0.2rem 0">手を近づけたときに 1 つ選んで話します (形式は上と同じ)。空なら吹き出しだけ出します。</p>
+      <textarea id="jtts-prox-phrases" rows="3" placeholder="なあに？ | なあに&#10;ちかいよ&#10;..."></textarea>
     </div>
 
     <div id="audio-section">
@@ -800,6 +893,10 @@
       </div>
       <div class="grid2">
         <div>
+          <label for="lt-soon">直前通知 (秒前、0=無効)</label>
+          <input type="number" id="lt-soon" min="0" max="120" step="5" placeholder="15">
+        </div>
+        <div>
           <label for="lt-repeat">超過繰返し (秒、0=1回)</label>
           <input type="number" id="lt-repeat" min="0" max="300" step="5" placeholder="30">
         </div>
@@ -808,6 +905,14 @@
       <input id="lt-warn-text" placeholder="のこり1分です">
       <label for="lt-warn-reading">残り通知 読み (ひらがな)</label>
       <input id="lt-warn-reading" placeholder="のこり いっぷん です">
+      <label for="lt-soon-text">直前通知 表示テキスト</label>
+      <input id="lt-soon-text" placeholder="のこり15秒です">
+      <label for="lt-soon-reading">直前通知 読み (ひらがな)</label>
+      <input id="lt-soon-reading" placeholder="のこり じゅうごびょう です">
+      <label for="lt-just-text">時間ちょうど 表示テキスト</label>
+      <input id="lt-just-text" placeholder="（空欄なら超過と同じ）">
+      <label for="lt-just-reading">時間ちょうど 読み (ひらがな)</label>
+      <input id="lt-just-reading" placeholder="（空欄なら超過と同じ）">
       <label for="lt-over-text">超過 表示テキスト</label>
       <input id="lt-over-text" placeholder="時間です!">
       <label for="lt-over-reading">超過 読み (ひらがな)</label>
@@ -855,6 +960,7 @@
         <span>頭タッチで会話を中断する (バージイン)</span>
       </label>
       <p class="hint">応答再生中にアバター画面 (頭) をタップで AI 応答を中断します。タッチ センサが敏感で誤動作しやすいので、初期値はオフです。なでなで (前→中→後の連続タッチ) は本トグルとは独立で常に有効です。保存後の再起動で反映されます。</p>
+      <div id="prox-anchor"></div>
     </div>
   </section><!-- /tab-panel "chat" -->
 
@@ -867,6 +973,12 @@
         <span>バッテリー残量ゲージを表示する</span>
       </label>
       <p class="hint">アバター画面の左上に残量ゲージを表示します（保存後の再起動で反映）</p>
+
+      <label class="toggle-label" for="startup-arpeggio-enabled" style="margin-top:1rem">
+        <input type="checkbox" id="startup-arpeggio-enabled" checked>
+        <span>起動時のアルペジオを再生する</span>
+      </label>
+      <p class="hint">起動直後の C5–E5–G5（スピーカー動作確認音）を鳴らすかどうか。OFF にすると無音起動（保存後の再起動で反映）</p>
 
       <label class="toggle-label" for="servo-enabled" style="margin-top:1rem">
         <input type="checkbox" id="servo-enabled" checked>
@@ -999,6 +1111,8 @@
         選んで「書き込み」を押すと、暗号化された BLE 経由で新ファームを別パーティションに書き込み、
         再起動します。成功後はブラウザ側で BLE が切断されるので、手動で再接続してください。
       </p>
+      <label for="ota-channel">チャンネル</label>
+      <select id="ota-channel" style="margin-bottom:0.5rem" title="正式版以外 (alpha / beta / rc) も一覧に出す"></select>
       <label for="ota-release">リリース</label>
       <select id="ota-release" style="margin-bottom:0.5rem"><option value="">(自前ファイルを使う)</option></select>
       <div class="ota-row">
@@ -1026,6 +1140,11 @@
      if absent (e.g. local file:// without a build) the avatar preview is skipped
      and BLE tuning still works (see setupAvatarPreview's guard). -->
 <script src="avatar_module.js" onerror="window.__avatarModuleMissing=true"></script>
+<!-- Transport-agnostic helpers (log panel / tab bar / board facts) shared
+     with the Wi-Fi settings page. Sibling file both in the repo (tools/) and
+     on the deployed site (pages.yml copies it next to settings.html), so the
+     same tag works over file:// during development. -->
+<script src="settings_common.js"></script>
 <!-- Avatar DSL compiler bundle (lexer/parser/emitter/compile/opcodes from
      tools/avatar_dsl/), concatenated into an IIFE that hangs the public API
      on window.AvatarDsl. Injected at Pages-deploy time by tools/avatar_dsl/
@@ -1061,6 +1180,7 @@ const CHR_RTP_EN  = 'e3f0a011-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 const CHR_JTTS_IDLE_EN = 'e3f0a022-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // BatteryGauge — encrypted 1-byte flag (show/hide the top-left battery gauge).
 const CHR_BAT_GAUGE = 'e3f0a017-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+const CHR_STARTUP_ARP = 'e3f0a02e-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // ServoLimits — encrypted compact JSON of per-servo zero + motion range.
 const CHR_SERVO_LIMITS = 'e3f0a018-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // ServoRangeMode — encrypted 1-byte flag (0=off, 1=on). ON puts the device
@@ -1104,13 +1224,20 @@ const CHR_MIC_LIP_GAIN = 'e3f0a023-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // follows the avatar's mouth_open. Staged via Apply path (reboot required).
 const CHR_LED_MOUTH_SYNC = 'e3f0a024-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // OperationMode — encrypted 1-byte enum (0=MicLipSync, 1=JttsRandom,
-// 2=Conversation). Single source of truth for the avatar's primary
-// behaviour. Staged via Apply path (reboot required).
+// 2=Conversation, 3=AsrLocal, 4=EspNowRemote, 5=EspNowSender). Single source
+// of truth for the avatar's primary behaviour. Staged via Apply path (reboot
+// required).
 const CHR_OPERATION_MODE = 'e3f0a025-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // BargeInEnabled — encrypted 1-byte flag (0=disabled, 1=enabled). When
 // on, a screen tap mid-reply interrupts the AI; off by default because
 // the capacitive pad fires false positives from incidental contact.
 const CHR_BARGE_IN_ENABLED = 'e3f0a026-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// Proximity (CoreS3 LTR-553): R = 12 B [en u8, near u16, far u16, hold u16,
+// cooldown u8, raw u16, near_now u8, available u8], W = first 8 B. Immediate.
+const CHR_PROXIMITY = 'e3f0a030-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// ProximityTuning: R = 11 B [gain, led_freq, led_duty, led_current, pulses,
+// meas_rate, offset u16, raw u16, saturated], W = first 8 B. Immediate.
+const CHR_PROXIMITY_TUNING = 'e3f0a031-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // DeviceName (R/W) — operator-set BLE advertising name + mDNS hostname seed.
 const CHR_DEVICE_NAME = 'e3f0a027-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // AuthPassword (write-only) — set/clears the BLE+HTTP auth gate. Empty body
@@ -1127,6 +1254,15 @@ const CHR_LIP_SYNC_MODE = 'e3f0a02a-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // MicLipAgcEnabled — encrypted 1-byte flag. When 1, mic lip-sync uses
 // adaptive noise-floor tracking. Staged via Apply path (reboot required).
 const CHR_MIC_LIP_AGC = 'e3f0a02b-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// SpeakerVolume — encrypted R/W. 2-byte payload [pct LE u16] in 0..200
+// (100 = factory default per board). Live-applied (no reboot).
+const CHR_SPEAKER_VOLUME = 'e3f0a02c-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// JttsSay — encrypted WRITE-only. UTF-8 kana bytes; the device spawns
+// a worker to synthesise + play through M5.Speaker. Test trigger only.
+const CHR_JTTS_SAY = 'e3f0a02d-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// sanoTTS-jp 重み: R = 状態 JSON, W = {"op":"fetch","release","file"} / {"op":"clear"}。
+// 機体が自分の Wi-Fi で公式 GitHub Releases から取得する (スマホ側の通信は不要)。
+const CHR_SANOTTS = 'e3f0a02f-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 // AvatarBytecode — encrypted RW. Chunked upload of the avatar face .avbc
 // (mirrors `POST /api/avatar-dsl` on the HTTP side). READ returns a status
 // JSON; WRITE accepts a 1-byte op header followed by op-specific payload:
@@ -1135,18 +1271,13 @@ const CHR_MIC_LIP_AGC = 'e3f0a02b-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 //   0x02 commit ()
 //   0xff reset  ()         (revert to firmware-embedded default)
 const CHR_AVATAR_BC = 'e3f0a021-7b1c-4d2a-9e6f-2c5a8d4b1f00';
+// Board facts (labels / capabilities / firmware-ZIP slug) live in
+// settings_common.js — window.StackchanSettings.BOARDS.
 const BOARD_M5_BASE = 0;
 const BOARD_TAKAO_BASE = 1;
 const BOARD_ATOM_NYAN = 2;
 const BOARD_ATOM_S3 = 3;
 const BOARD_STOPWATCH = 4;
-const BOARD_LABELS = {
-  0: 'CoreS3 + M5 base',
-  1: 'CoreS3 + Takao base',
-  2: 'AtomS3R + Atomic ECHO BASE',
-  3: 'AtomS3 + Atomic ECHO BASE (slim)',
-  4: 'M5 StopWatch (C152)',
-};
 const CHR_JTTS    = 'e3f0a008-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 const CHR_OTA_CTRL = 'e3f0a009-7b1c-4d2a-9e6f-2c5a8d4b1f00';
 const CHR_OTA_DATA = 'e3f0a00a-7b1c-4d2a-9e6f-2c5a8d4b1f00';
@@ -1192,25 +1323,55 @@ const DIS_CHRS = {
 
 // --- State ---
 let bleDevice = null, bleServer = null, svc = null;
-let chrSsid = null, chrPass = null, chrKey = null, chrApply = null, chrStatus = null, chrKx = null, chrEn = null, chrRtpEn = null, chrJttsIdleEn = null, chrJtts = null, chrOtaCtrl = null, chrOtaData = null, chrProvider = null, chrGeminiKey = null, chrXiaozhiUrl = null, chrXiaozhiToken = null, chrFaceConfig = null, chrBattery = null, chrBatGauge = null, chrServoEnabled = null, chrMcpToken = null, chrLtConfig = null, chrServoLimits = null, chrServoRangeMode = null, chrServoPositions = null, chrBoardKind = null, chrWifiIp = null, chrWifiMac = null, chrAudioCtrl = null, chrAudioData = null, chrAudioCredit = null, chrAudioMetrics = null, chrLedState = null, chrMicLipGain = null, chrLedMouthSync = null, chrLipSyncMode = null, chrMicLipAgc = null, chrOperationMode = null, chrAudioOutput = null, chrBargeIn = null, chrDeviceName = null, chrAuthPassword = null, chrAvatarBc = null;
+let chrSsid = null, chrPass = null, chrKey = null, chrApply = null, chrStatus = null, chrKx = null, chrEn = null, chrRtpEn = null, chrJttsIdleEn = null, chrJtts = null, chrOtaCtrl = null, chrOtaData = null, chrProvider = null, chrGeminiKey = null, chrXiaozhiUrl = null, chrXiaozhiToken = null, chrFaceConfig = null, chrBattery = null, chrBatGauge = null, chrStartupArp = null, chrServoEnabled = null, chrMcpToken = null, chrLtConfig = null, chrServoLimits = null, chrServoRangeMode = null, chrServoPositions = null, chrBoardKind = null, chrWifiIp = null, chrWifiMac = null, chrAudioCtrl = null, chrAudioData = null, chrAudioCredit = null, chrAudioMetrics = null, chrLedState = null, chrMicLipGain = null, chrLedMouthSync = null, chrLipSyncMode = null, chrMicLipAgc = null, chrSpeakerVolume = null, chrJttsSay = null, chrSanoTts = null, chrOperationMode = null, chrAudioOutput = null, chrBargeIn = null, chrProximity = null, chrProximityTuning = null, chrDeviceName = null, chrAuthPassword = null, chrAvatarBc = null;
 let boardKind = null; // null = unknown (older firmware), else 0/1/2 from BOARD_*
 let batteryPollTimer = null;  // setInterval handle while connected
 let jttsInitialJson = '';  // last read JSON, used to detect Apply-time changes
 let servoLimitsInitial = ''; // last read servo-limits JSON (Apply-time change detection)
 let otaInFlight = false;
 let aesKey = null;  // CryptoKey for AES-256-GCM, derived per connection
+// ensureAuthenticated() が最後に使った HKDF salt (空 = 認証なし)。Recovery への
+// 再接続 (ADR-001 OTA 引き継ぎ) で同じ鍵導出を黙って繰り返すために保持する。
+let authSalt = new Uint8Array(0);
 
 // --- Log ---
-const logEl = document.getElementById('log');
-function log(msg, cls = 'info') {
-  const now = new Date();
-  const ts = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
-  const div = document.createElement('div');
-  div.className = 'entry';
-  div.innerHTML = `<span class="ts">[${ts}]</span><span class="${cls}">${msg}</span>`;
-  logEl.appendChild(div);
-  logEl.scrollTop = logEl.scrollHeight;
+// Shared implementation (settings_common.js). Classless calls render as
+// "info" on this page — the historical default here.
+StackchanSettings.init({ logDefaultClass: 'info' });
+StackchanSettings.proxInsertSection(document.getElementById('prox-anchor'));
+// chr 0x30 → {enabled, near, far, hold_ms, cooldown_s, raw, near_now, available}
+function proxDecode(b) {
+  if (!b || b.length < 12) return null;
+  const u16 = (i) => b[i] | (b[i + 1] << 8);
+  return { enabled: b[0] !== 0, near: u16(1), far: u16(3), hold_ms: u16(5), cooldown_s: b[7],
+           raw: u16(8), near_now: b[10] !== 0, available: b[11] !== 0 };
 }
+function proxEncode(v) {
+  return new Uint8Array([v.enabled ? 1 : 0, v.near & 0xff, v.near >> 8, v.far & 0xff, v.far >> 8,
+                         v.hold_ms & 0xff, v.hold_ms >> 8, v.cooldown_s & 0xff]);
+}
+StackchanSettings.proxLivePolling(async () => {
+  if (!chrProximity) throw new Error('no chr');
+  return proxDecode(await readEncrypted(chrProximity));
+});
+function proxTuningDecode(b) {
+  if (!b || b.length < 8) return null;
+  return { gain: b[0], led_freq: b[1], led_duty: b[2], led_current: b[3], pulses: b[4], meas_rate: b[5],
+           offset: b[6] | (b[7] << 8) };
+}
+StackchanSettings.proxSetupApply(async (v) => {
+  if (!chrProximity) throw new Error('未接続か、この firmware は近接センサー非対応です');
+  await writeEncrypted(chrProximity, proxEncode(v));
+  document.getElementById('prox-enabled').dataset.initial = JSON.stringify(v);
+  log(`近接の閾値を適用 (near=${v.near} far=${v.far} hold=${v.hold_ms}ms cooldown=${v.cooldown_s}s) — 即時反映`, 'ok');
+});
+StackchanSettings.proxSetupTuning(async (v) => {
+  if (!chrProximityTuning) throw new Error('未接続か、この firmware は調整モード非対応です');
+  await writeEncrypted(chrProximityTuning, new Uint8Array([v.gain, v.led_freq, v.led_duty, v.led_current,
+                                                           v.pulses, v.meas_rate, v.offset & 0xff, v.offset >> 8]));
+  log(`近接センサー調整を適用 (gain=${['x16','x32','x64'][v.gain]} LED=${[5,10,20,50,100][v.led_current]}mA pulses=${v.pulses} offset=${v.offset})`, 'ok');
+});
+const log = StackchanSettings.log;
 
 // --- UI helpers ---
 function setBleUi(connected) {
@@ -1224,6 +1385,12 @@ function setBleUi(connected) {
   applyBtn.textContent = '保存 & 再起動';
   document.getElementById('btn-disconnect').disabled = !connected;
   document.getElementById('btn-connect').disabled = connected;
+  if (!connected) StackchanSettings.proxLiveStop();
+  // Enable the jtts-say test button only while connected AND the chr
+  // is present (older firmware won't expose it).
+  const sayBtn = document.getElementById('btn-jtts-say');
+  if (sayBtn) sayBtn.disabled = !(connected && chrJttsSay);
+  if (typeof refreshSanoTtsSection === 'function') refreshSanoTtsSection(connected);
   // OTA button gating moved to refreshOtaButton() — it now also considers
   // the release dropdown and the connection's actual chr availability.
   if (typeof refreshOtaButton === 'function') refreshOtaButton();
@@ -1244,9 +1411,11 @@ function refreshAudioButton() {
     !(connected && chrAudioData && file && !convEnabled);
 }
 
+let deviceWifiConnected = false;
 function updateStatus(data) {
   const flags = data.getUint8(0);
   const wifi  = data.getUint8(1);
+  deviceWifiConnected = !!wifi;
   document.getElementById('flag-ssid').classList.toggle('set', !!(flags & 0x01));
   document.getElementById('flag-pass').classList.toggle('set', !!(flags & 0x02));
   document.getElementById('flag-key' ).classList.toggle('set', !!(flags & 0x04));
@@ -1440,6 +1609,7 @@ function promptForAuthPassword(deviceName) {
 // only in the local scope (no localStorage) so it lives in memory just
 // long enough to derive the salt and then becomes garbage-collectible.
 async function ensureAuthenticated() {
+  authSalt = new Uint8Array(0);
   if (!chrStatus) return; // very old firmware — nothing to probe against
   try {
     await readEncrypted(chrStatus);
@@ -1470,6 +1640,7 @@ async function ensureAuthenticated() {
   } catch (e) {
     throw new Error('パスワードが違うため接続を中断: ' + e.message);
   }
+  authSalt = salt;
   log('BLE 認証 OK', 'ok');
 }
 
@@ -1638,6 +1809,10 @@ const JTTS_NUM_FIELDS = {
   breathiness:     'jtts-breath',
   vibrato_rate_hz: 'jtts-vibrate',
   vibrato_cents:   'jtts-vibratoc',
+  glottal_oq:      'jtts-oq',
+  tilt_db:         'jtts-tilt',
+  bw_scale:        'jtts-bwscale',
+  hmm_half_tone:   'jtts-halftone',
 };
 
 function readJttsForm() {
@@ -1646,6 +1821,10 @@ function readJttsForm() {
   const obj = {};
   const voice = document.getElementById('jtts-voice').value;
   if (voice) obj.voice = voice;
+  const synth = document.getElementById('jtts-synth').value;
+  if (synth && synth !== 'v2') obj.synth = synth;
+  const engine = document.getElementById('jtts-engine').value;
+  if (engine && engine !== 'auto') obj.engine = engine;
   for (const [key, id] of Object.entries(JTTS_NUM_FIELDS)) {
     const v = document.getElementById(id).value.trim();
     if (v !== '') {
@@ -1653,34 +1832,29 @@ function readJttsForm() {
       if (Number.isFinite(n)) obj[key] = n;
     }
   }
-  // Each line is `display | reading`. Emit a plain string when the two are
-  // identical (compact — keeps the 768-byte JttsConfig budget), otherwise an
-  // object {text, reading}. The device parser accepts both forms.
-  const phrases = document.getElementById('jtts-phrases').value
-    .split('\n')
-    .map(line => {
-      const bar = line.indexOf('|');
-      const text = (bar < 0 ? line : line.slice(0, bar)).trim();
-      const reading = (bar < 0 ? line : line.slice(bar + 1)).trim();
-      return { text, reading };
-    })
-    .filter(p => p.text.length > 0 || p.reading.length > 0)
-    .map(p => {
-      const text = p.text || p.reading;
-      const reading = p.reading || p.text;
-      return text === reading ? text : { text, reading };
-    });
+  // `表示 | 読み` pair support shared with the Wi-Fi page (settings_common.js).
+  const phrases = StackchanSettings.jttsPhrasesFromText(
+      document.getElementById('jtts-phrases').value);
   if (phrases.length > 0) obj.phrases = phrases;
+  const order = document.getElementById('jtts-phrase-order').value;
+  if (order === 'sequential') obj.phrase_order = order;
+  const proxPhrases = StackchanSettings.jttsPhrasesFromText(
+      document.getElementById('jtts-prox-phrases').value);
+  if (proxPhrases.length > 0) obj.proximity_phrases = proxPhrases;
   return obj;
 }
 
 function writeJttsForm(json) {
   // Reset all inputs first so leftover state never bleeds across configs.
   document.getElementById('jtts-voice').value = 'female';
+  document.getElementById('jtts-synth').value = 'v2';
+  document.getElementById('jtts-engine').value = 'auto';
   for (const id of Object.values(JTTS_NUM_FIELDS)) {
     document.getElementById(id).value = '';
   }
   document.getElementById('jtts-phrases').value = '';
+  document.getElementById('jtts-prox-phrases').value = '';
+  document.getElementById('jtts-phrase-order').value = 'random';
   if (!json) return;
   let obj;
   try { obj = JSON.parse(json); }
@@ -1688,18 +1862,27 @@ function writeJttsForm(json) {
   if (obj.voice === 'male' || obj.voice === 'female') {
     document.getElementById('jtts-voice').value = obj.voice;
   }
+  if (obj.synth === 'classic' || obj.synth === 'v2') {
+    document.getElementById('jtts-synth').value = obj.synth;
+  }
+  if (['auto', 'formant', 'unit', 'hmm', 'sano'].includes(obj.engine)) {
+    document.getElementById('jtts-engine').value = obj.engine;
+  }
   for (const [key, id] of Object.entries(JTTS_NUM_FIELDS)) {
     if (typeof obj[key] === 'number') {
       document.getElementById(id).value = obj[key];
     }
   }
   if (Array.isArray(obj.phrases)) {
-    document.getElementById('jtts-phrases').value = obj.phrases.map(p => {
-      if (typeof p === 'string') return p;
-      const text = p.text ?? p.reading ?? '';
-      const reading = p.reading ?? p.text ?? '';
-      return text === reading ? text : `${text} | ${reading}`;
-    }).join('\n');
+    document.getElementById('jtts-phrases').value =
+        StackchanSettings.jttsPhrasesToText(obj.phrases);
+  }
+  if (obj.phrase_order === 'sequential') {
+    document.getElementById('jtts-phrase-order').value = 'sequential';
+  }
+  if (Array.isArray(obj.proximity_phrases)) {
+    document.getElementById('jtts-prox-phrases').value =
+        StackchanSettings.jttsPhrasesToText(obj.proximity_phrases);
   }
 }
 
@@ -1725,6 +1908,7 @@ function applyCapabilityGating() {
   const hasEnable = !!chrEn;
   const hasRtpEnable = !!chrRtpEn;
   const hasBatGauge = !!chrBatGauge;
+  const hasStartupArp = !!chrStartupArp;
   const hasServoEnabled = !!chrServoEnabled;
   const hasMcpToken = !!chrMcpToken;
   const hasJtts = !!chrJtts;
@@ -1751,6 +1935,8 @@ function applyCapabilityGating() {
   setVisible('label.toggle-label[for="rtp-enabled"] + p.hint', hasRtpEnable);
   setVisible('label.toggle-label[for="bat-gauge-enabled"]', hasBatGauge);
   setVisible('label.toggle-label[for="bat-gauge-enabled"] + p.hint', hasBatGauge);
+  setVisible('label.toggle-label[for="startup-arpeggio-enabled"]', hasStartupArp);
+  setVisible('label.toggle-label[for="startup-arpeggio-enabled"] + p.hint', hasStartupArp);
   setVisible('label.toggle-label[for="servo-enabled"]', hasServoEnabled);
   setVisible('label.toggle-label[for="servo-enabled"] + p.hint', hasServoEnabled);
   setVisible('#mcp-section', hasMcpToken);
@@ -1791,6 +1977,12 @@ function applyCapabilityGating() {
                     (boardKind === BOARD_ATOM_NYAN) ||
                     (boardKind === BOARD_ATOM_S3);
   document.getElementById('dis-battery-row').style.display = noBattery ? 'none' : '';
+  // Proximity sensor: CoreS3 mainboard only (BOARDS.proximity); unknown → show.
+  {
+    const cap = StackchanSettings.BOARDS[boardKind];
+    StackchanSettings.proxSetVisible(!chrProximity ? false : (cap ? !!cap.proximity : true));
+    if (!chrProximity) StackchanSettings.proxLiveStop();
+  }
   if (noBattery) {
     setVisible('label.toggle-label[for="bat-gauge-enabled"]', false);
     setVisible('label.toggle-label[for="bat-gauge-enabled"] + p.hint', false);
@@ -1803,11 +1995,11 @@ function applyCapabilityGating() {
   if (boardKind != null) {
     const modelEl = document.getElementById('dis-model');
     if (modelEl) {
-      modelEl.textContent = BOARD_LABELS[boardKind] || `kind ${boardKind}`;
+      modelEl.textContent = StackchanSettings.boardLabel(boardKind);
     }
     const hdrBoard = document.getElementById('hdr-board');
     if (hdrBoard) {
-      hdrBoard.textContent = BOARD_LABELS[boardKind] || `kind ${boardKind}`;
+      hdrBoard.textContent = StackchanSettings.boardLabel(boardKind);
     }
   }
   // Also mirror the firmware revision into the compact page header so the
@@ -1819,6 +2011,7 @@ function applyCapabilityGating() {
   if (fwEl && hdrFw && fwEl.textContent && fwEl.textContent !== '—') {
     hdrFw.textContent = fwEl.textContent;
     if (headerInfo) headerInfo.hidden = false;
+    applyFirmwareChannel(fwEl.textContent);
   }
 }
 
@@ -1873,23 +2066,55 @@ async function extractZip(buffer) {
 // Load release list (same versions.json the Web Flasher uses). Populates the
 // OTA release dropdown — independent of BLE state, so a user can pick a
 // release before the device is even connected.
-let otaReleases = [];
+// The manifest (versions-all.json) carries every channel; the チャンネル
+// dropdown (default: 正式 = stable, remembered in localStorage) decides which
+// tags are offered. Once the device reports its firmware tag, a device
+// running an alpha build widens the default to alpha so it can find the
+// next alpha (see applyFirmwareChannel).
+let otaReleases = [];       // entries visible under the chosen channel
+let otaAllReleases = [];    // full manifest
+let otaChannelTouched = false;  // user picked a channel explicitly this session
+StackchanSettings.populateChannelSelect(document.getElementById('ota-channel'),
+                                        StackchanSettings.loadChannelPref());
+function renderOtaReleases() {
+  const sel = document.getElementById('ota-release');
+  const channel = document.getElementById('ota-channel').value;
+  otaReleases = StackchanSettings.filterReleases(otaAllReleases, channel);
+  const keep = sel.value;
+  sel.innerHTML = '<option value="">(自前ファイルを使う)</option>';
+  for (const rel of otaReleases) {
+    const o = document.createElement('option');
+    o.value = rel.tag;
+    o.textContent = StackchanSettings.releaseLabel(rel);
+    sel.appendChild(o);
+  }
+  if (keep && otaReleases.some(r => r.tag === keep)) sel.value = keep;
+}
 async function loadOtaReleases() {
   const sel = document.getElementById('ota-release');
   if (!sel) return;
   try {
-    const r = await fetch('./versions.json', { cache: 'no-cache' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    otaReleases = await r.json();
-    sel.innerHTML = '<option value="">(自前ファイルを使う)</option>';
-    for (const rel of otaReleases) {
-      const o = document.createElement('option');
-      o.value = rel.tag;
-      o.textContent = rel.tag;
-      sel.appendChild(o);
-    }
+    otaAllReleases = await StackchanSettings.fetchReleaseManifest('./');
+    renderOtaReleases();
   } catch (e) {
     sel.innerHTML = '<option value="">(リリース一覧取得失敗)</option>';
+  }
+}
+document.getElementById('ota-channel').addEventListener('change', () => {
+  otaChannelTouched = true;
+  StackchanSettings.saveChannelPref(document.getElementById('ota-channel').value);
+  renderOtaReleases();
+});
+// Called when the DIS firmware revision arrives: a device on a pre-release
+// channel should see that channel by default (unless the user already
+// chose one). Never narrows a wider choice.
+function applyFirmwareChannel(fwTag) {
+  if (otaChannelTouched) return;
+  const chSel = document.getElementById('ota-channel');
+  const wider = StackchanSettings.widerChannel(chSel.value, StackchanSettings.channelForFirmware(fwTag));
+  if (wider !== chSel.value) {
+    chSel.value = wider;
+    renderOtaReleases();
   }
 }
 
@@ -1901,14 +2126,7 @@ async function fetchReleaseFirmware(tag) {
   // legacy single-zip releases (pre-AtomS3R) used a flat .zip field that
   // only ever held a cores3 image. boardKind = null = pre-CHR_BOARD_KIND
   // firmware; assume cores3 there (= original behaviour).
-  const boardName = (() => {
-    switch (boardKind) {
-      case BOARD_ATOM_NYAN: return 'atoms3r';
-      case BOARD_ATOM_S3:   return 'atoms3';
-      case BOARD_STOPWATCH: return 'stopwatch';
-      default:              return 'cores3'; // M5_BASE / TAKAO_BASE / null
-    }
-  })();
+  const boardName = StackchanSettings.boardSlug(boardKind);
   let zipName = null;
   if (rel.boards && rel.boards[boardName]) zipName = rel.boards[boardName];
   else if (rel.zip && boardName === 'cores3') zipName = rel.zip;
@@ -1949,20 +2167,136 @@ async function readOtaStatus() {
   return JSON.parse(dec.decode(bytes));
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ADR-001: Main は OTA を自分では受けず、bootctl に「起動先=Recovery」を書いて
+// 再起動する (begin の応答が state=failed, error="rebooting to recovery")。
+// Recovery は同じ BLE アドレス・同じ Service/KeyExchange/OtaControl/OtaData で
+// 広告するので、requestDevice() で得た同じ BluetoothDevice に対して
+// gatt.connect() を再試行すればチューザー無しで繋ぎ直せる。再接続後は GATT の
+// 取り直しと鍵交換 (同じ salt) をやり直す。
+async function reconnectForRecoveryOta(timeoutMs = 60000) {
+  const t0 = performance.now();
+  // Main の再起動で切断されるのを待つ (最大 10 秒)。
+  while (bleDevice.gatt.connected && performance.now() - t0 < 10000) {
+    await sleep(200);
+  }
+  if (bleDevice.gatt.connected) {
+    try { bleDevice.gatt.disconnect(); } catch (_) { /* ignore */ }
+    await sleep(500);
+  }
+  log('Recovery の広告を待って再接続します…');
+  document.getElementById('ble-dot').className = 'dot ble-connecting';
+  document.getElementById('ble-label').textContent = 'Recovery に再接続中…';
+  let server = null;
+  let lastErr = null;
+  while (performance.now() - t0 < timeoutMs) {
+    try {
+      server = await bleDevice.gatt.connect();
+      break;
+    } catch (e) {
+      lastErr = e;
+      await sleep(1000);
+    }
+  }
+  if (!server) {
+    throw new Error(`Recovery に再接続できません (${lastErr ? lastErr.message : 'timeout'})`);
+  }
+  bleServer = server;
+  svc = await bleServer.getPrimaryService(SVC_UUID);
+  chrKx = await svc.getCharacteristic(CHR_KX);
+  chrOtaCtrl = await svc.getCharacteristic(CHR_OTA_CTRL);
+  chrOtaData = await svc.getCharacteristic(CHR_OTA_DATA);
+  await setupSession(authSalt);
+  setBleUi(true);
+  document.getElementById('ble-label').textContent = 'BLE 接続中 (Recovery)';
+  log('Recovery に再接続、鍵交換完了', 'ok');
+}
+
+// {"op":"fetch","tag"}: 機体自身が Wi-Fi でリリースを取得する。ADR-001 の Main は
+// Recovery へ引き継ぐので、再接続して Recovery の進捗 (OtaControl の状態) を
+// 1 秒ごとに読む。書き込み完了で機体が再起動 → 切断で終了。
+async function performFetchOta(tag) {
+  if (otaInFlight) return;
+  otaInFlight = true;
+  document.getElementById('btn-ota').disabled = true;
+  document.getElementById('btn-apply').disabled = true;
+  document.getElementById('btn-disconnect').disabled = true;
+  StackchanSettings.proxLiveStop();
+  try {
+    log(`機体に ${tag} の取得を指示します…`);
+    await writeEncrypted(chrOtaCtrl, strToBytes(JSON.stringify({op: 'fetch', tag})));
+    let st = await readOtaStatus();
+    if ((st.error || '').includes('rebooting to recovery')) {
+      log('デバイスは更新モード (Recovery) で再起動し、Wi-Fi で取得します。', 'info');
+      document.getElementById('ota-stats').textContent = 'Recovery へ再起動中…';
+      await reconnectForRecoveryOta();
+    } else if (st.state === 'failed') {
+      throw new Error(`fetch に失敗 (${st.error || ''})`);
+    }
+    // 進捗ポーリング。取得開始 (HTTPS 接続) まで数秒は idle のまま。
+    const t0 = performance.now();
+    let lastReceived = 0, lastMs = t0, sawReceiving = false;
+    while (true) {
+      await sleep(1000);
+      if (!bleDevice.gatt.connected) break; // 書き込み完了 → 再起動で切断
+      try {
+        st = await readOtaStatus();
+      } catch (e) {
+        break; // 切断中
+      }
+      if (st.state === 'receiving') {
+        sawReceiving = true;
+        const now = performance.now();
+        const bps = ((st.received - lastReceived) * 1000) / Math.max(1, now - lastMs);
+        setOtaProgress(st.received, st.total, bps);
+        lastReceived = st.received; lastMs = now;
+      } else if (st.state === 'done') {
+        setOtaProgress(st.total, st.total, null);
+        break;
+      } else if (st.state === 'failed') {
+        throw new Error(`取得に失敗 (${st.error || ''})`);
+      } else if (!sawReceiving && performance.now() - t0 > 90000) {
+        throw new Error('90 秒待っても取得が始まりません (Wi-Fi / タグを確認)');
+      }
+    }
+    log('OTA 完了 — 機体が新ファームを起動し、起動確認まで自動で進みます。', 'ok');
+    document.getElementById('ota-stats').textContent = '再起動中…';
+  } catch (e) {
+    log(`OTA エラー: ${e.message}`, 'err');
+    document.getElementById('ota-stats').textContent = `失敗: ${e.message}`;
+    document.getElementById('btn-ota').disabled = false;
+    document.getElementById('btn-apply').disabled = false;
+    document.getElementById('btn-disconnect').disabled = false;
+  } finally {
+    otaInFlight = false;
+  }
+}
+
 async function performOta(file) {
   if (otaInFlight) return;
   otaInFlight = true;
   document.getElementById('btn-ota').disabled = true;
   document.getElementById('btn-apply').disabled = true;
   document.getElementById('btn-disconnect').disabled = true;
+  StackchanSettings.proxLiveStop();
   try {
     const total = file.size;
     log(`OTA 開始: ${file.name} (${fmtBytes(total)})`);
 
-    // begin
-    await writeEncrypted(chrOtaCtrl, strToBytes(JSON.stringify({op: 'begin', size: total})));
-    const st = await readOtaStatus();
-    if (st.state !== 'receiving') {
+    // begin。ADR-001 レイアウトの Main は Recovery へ引き継ぐので、その場合は
+    // 再接続してもう一度 begin する (引き継ぎは 1 回だけ許す)。
+    let st = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await writeEncrypted(chrOtaCtrl, strToBytes(JSON.stringify({op: 'begin', size: total})));
+      st = await readOtaStatus();
+      if (st.state === 'receiving') break;
+      if (attempt === 0 && (st.error || '').includes('rebooting to recovery')) {
+        log('デバイスは更新モード (Recovery) で再起動して受信します。', 'info');
+        document.getElementById('ota-stats').textContent = 'Recovery へ再起動中…';
+        await reconnectForRecoveryOta();
+        continue;
+      }
       throw new Error(`begin に失敗 (${st.state}: ${st.error || ''})`);
     }
     setOtaProgress(0, total, null);
@@ -1998,8 +2332,15 @@ async function performOta(file) {
     // in NimBLE's host queue; this caps the in-flight window.
     const FLUSH_EVERY = fastPath ? 16 : 1;
     let chunksSinceFlush = 0;
+    // 診断: 書き込み 1 回と状態読み取り 1 回にかかる時間の累計。Linux Chrome で
+    // 1.3 KB/s (1 チャンク約 370 ms) を観測したので、どちらで時間を食っているかを
+    // ログに出す (2026-09-15)。
+    const diag = { writeMs: 0, writes: 0, flushMs: 0, flushes: 0, writeMaxMs: 0 };
     async function maybeFlush(forceLog) {
+      const tf = performance.now();
       const st = await readOtaStatus();
+      diag.flushMs += performance.now() - tf;
+      diag.flushes++;
       if (st.state !== 'receiving') {
         throw new Error(`flush 中に session が消失 (${st.state}: ${st.error || ''})`);
       }
@@ -2033,7 +2374,15 @@ async function performOta(file) {
       }
       let off = 0;
       while (off + OTA_CHUNK_SIZE <= buf.length) {
+        const tw = performance.now();
         await writeChunk(buf.subarray(off, off + OTA_CHUNK_SIZE));
+        const dw = performance.now() - tw;
+        diag.writeMs += dw;
+        diag.writes++;
+        if (dw > diag.writeMaxMs) diag.writeMaxMs = dw;
+        if (diag.writes === 64) {
+          log(`診断: 最初の 64 書き込み 平均 ${(diag.writeMs / diag.writes).toFixed(1)} ms/回 (最大 ${diag.writeMaxMs.toFixed(0)} ms), 状態読み取り 平均 ${(diag.flushMs / Math.max(1, diag.flushes)).toFixed(1)} ms/回`, 'info');
+        }
         off += OTA_CHUNK_SIZE;
         received += OTA_CHUNK_SIZE;
         if (++chunksSinceFlush >= FLUSH_EVERY) {
@@ -2052,6 +2401,7 @@ async function performOta(file) {
     const elapsed = (performance.now() - t0) / 1000;
     setOtaProgress(received, total, received / elapsed);
     log(`データ送信完了 (${elapsed.toFixed(1)} 秒, 平均 ${fmtBytes(received / elapsed)}/s)`);
+    log(`診断: 書き込み ${diag.writes} 回 平均 ${(diag.writeMs / Math.max(1, diag.writes)).toFixed(1)} ms/回 (最大 ${diag.writeMaxMs.toFixed(0)} ms, 合計 ${(diag.writeMs / 1000).toFixed(1)} 秒), 状態読み取り ${diag.flushes} 回 平均 ${(diag.flushMs / Math.max(1, diag.flushes)).toFixed(1)} ms/回 (合計 ${(diag.flushMs / 1000).toFixed(1)} 秒), navigator: ${navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0] || '?'} on ${navigator.platform}`, 'info');
 
     // end → server sets boot partition and schedules reboot
     await writeEncrypted(chrOtaCtrl, strToBytes(JSON.stringify({op: 'end'})));
@@ -2059,7 +2409,7 @@ async function performOta(file) {
     if (final.state !== 'done') {
       throw new Error(`end に失敗 (${final.state}: ${final.error || ''})`);
     }
-    log('OTA 完了 — デバイスを再起動します。BLE が切断されたら新ファームで再接続してください。', 'ok');
+    log('OTA 完了 — デバイスを再起動します。新ファームの起動確認は自動で行われます。BLE が切断されたら再接続してください。', 'ok');
     document.getElementById('ota-stats').textContent = '再起動中…';
   } catch (e) {
     log(`OTA エラー: ${e.message}`, 'err');
@@ -2414,6 +2764,7 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       ['rtpEn',      CHR_RTP_EN],
       ['jttsIdleEn', CHR_JTTS_IDLE_EN],
       ['batGauge',   CHR_BAT_GAUGE],
+      ['startupArp', CHR_STARTUP_ARP],
       ['servoEnabled', CHR_SERVO_ENABLED],
       ['mcpToken',   CHR_MCP_TOKEN],
       ['ltConfig',   CHR_LT_CONFIG],
@@ -2441,9 +2792,14 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       ['ledMouthSync', CHR_LED_MOUTH_SYNC],
       ['lipSyncMode',  CHR_LIP_SYNC_MODE],
       ['micLipAgc',    CHR_MIC_LIP_AGC],
+      ['speakerVolume', CHR_SPEAKER_VOLUME],
+      ['jttsSay',       CHR_JTTS_SAY],
+      ['sanoTts',       CHR_SANOTTS],
       ['operationMode', CHR_OPERATION_MODE],
       ['audioOutput',   CHR_AUDIO_OUTPUT],
       ['bargeIn',       CHR_BARGE_IN_ENABLED],
+      ['proximity',     CHR_PROXIMITY],
+      ['proximityTuning', CHR_PROXIMITY_TUNING],
       ['deviceName',    CHR_DEVICE_NAME],
       ['authPassword',  CHR_AUTH_PASSWORD],
       ['avatarBc',  CHR_AVATAR_BC],
@@ -2467,6 +2823,7 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
     chrRtpEn    = found.rtpEn    ?? null;
     chrJttsIdleEn = found.jttsIdleEn ?? null;
     chrBatGauge = found.batGauge ?? null;
+    chrStartupArp = found.startupArp ?? null;
     chrServoEnabled = found.servoEnabled ?? null;
     chrMcpToken = found.mcpToken ?? null;
     chrLtConfig = found.ltConfig ?? null;
@@ -2494,9 +2851,14 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
     chrLedMouthSync = found.ledMouthSync ?? null;
     chrLipSyncMode = found.lipSyncMode ?? null;
     chrMicLipAgc = found.micLipAgc ?? null;
+    chrSpeakerVolume = found.speakerVolume ?? null;
+    chrJttsSay = found.jttsSay ?? null;
+    chrSanoTts = found.sanoTts ?? null;
     chrOperationMode = found.operationMode ?? null;
     chrAudioOutput = found.audioOutput ?? null;
     chrBargeIn = found.bargeIn ?? null;
+    chrProximity = found.proximity ?? null;
+    chrProximityTuning = found.proximityTuning ?? null;
     chrDeviceName = found.deviceName ?? null;
     chrAuthPassword = found.authPassword ?? null;
     chrAvatarBc = found.avatarBc ?? null;
@@ -2664,6 +3026,28 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       }
     }
 
+    if (chrProximity) {
+      try {
+        const v = proxDecode(await readEncrypted(chrProximity));
+        if (v) {
+          StackchanSettings.proxFillForm(v);
+          StackchanSettings.proxShowLive(v);
+          if (v.available) StackchanSettings.proxLiveStart();
+          document.getElementById('prox-enabled').dataset.initial = JSON.stringify(StackchanSettings.proxFormValues());
+          log(`近接: ${v.available ? (v.enabled ? '有効' : '無効') : 'センサーなし'} (near=${v.near} far=${v.far} hold=${v.hold_ms}ms cooldown=${v.cooldown_s}s)`);
+        }
+      } catch (e) {
+        log(`近接 状態の取得失敗: ${e.message}`, 'err');
+      }
+      if (chrProximityTuning) {
+        try {
+          StackchanSettings.proxFillTuning(proxTuningDecode(await readEncrypted(chrProximityTuning)));
+        } catch (e) {
+          log(`近接センサー調整 の取得失敗: ${e.message}`, 'err');
+        }
+      }
+    }
+
     // Device name (operator-set override; empty → device falls back to MAC).
     if (chrDeviceName) {
       try {
@@ -2703,7 +3087,7 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
         const bk = await readEncrypted(chrBoardKind);
         if (bk.length > 0) {
           boardKind = bk[0];
-          log(`基板: ${BOARD_LABELS[boardKind] || `kind ${boardKind}`}`);
+          log(`基板: ${StackchanSettings.boardLabel(boardKind)}`);
         }
       } catch (e) {
         log(`基板種別の取得失敗: ${e.message}`, 'err');
@@ -2719,6 +3103,18 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
         log(`バッテリーゲージ表示: ${enabled ? '有効' : '無効'}`);
       } catch (e) {
         log(`バッテリーゲージ設定の取得失敗: ${e.message}`, 'err');
+      }
+    }
+
+    if (chrStartupArp) {
+      try {
+        const baBytes = await readEncrypted(chrStartupArp);
+        const enabled = baBytes.length > 0 && baBytes[0] !== 0;
+        document.getElementById('startup-arpeggio-enabled').checked = enabled;
+        document.getElementById('startup-arpeggio-enabled').dataset.initial = enabled ? '1' : '0';
+        log(`起動アルペジオ: ${enabled ? '有効' : '無効'}`);
+      } catch (e) {
+        log(`起動アルペジオ設定の取得失敗: ${e.message}`, 'err');
       }
     }
 
@@ -2738,18 +3134,8 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       try {
         const ltBytes = await readEncrypted(chrLtConfig);
         const ltJson = dec.decode(ltBytes);
-        if (ltJson) {
-          try {
-            const o = JSON.parse(ltJson);
-            if (o.total_s  != null) document.getElementById('lt-total').value  = o.total_s;
-            if (o.warn_s   != null) document.getElementById('lt-warn').value   = o.warn_s;
-            if (o.repeat_s != null) document.getElementById('lt-repeat').value = o.repeat_s;
-            if (o.warn) { if (o.warn.text) document.getElementById('lt-warn-text').value = o.warn.text;
-                          if (o.warn.reading) document.getElementById('lt-warn-reading').value = o.warn.reading; }
-            if (o.over) { if (o.over.text) document.getElementById('lt-over-text').value = o.over.text;
-                          if (o.over.reading) document.getElementById('lt-over-reading').value = o.over.reading; }
-          } catch (_) { /* malformed stored JSON — leave placeholders */ }
-        }
+        // Malformed stored JSON leaves the placeholders (seed no-ops).
+        StackchanSettings.seedLtConfigForm(ltJson);
         log(ltJson ? `LT 設定を読み込み: ${ltBytes.length}B` : 'LT 設定: ファーム既定値');
       } catch (e) {
         log(`LT 設定の取得失敗: ${e.message}`, 'err');
@@ -2818,6 +3204,10 @@ document.getElementById('btn-connect').addEventListener('click', async () => {
       await loadMicLipGain();
     }
 
+    if (chrSpeakerVolume) {
+      await loadSpeakerVolume();
+    }
+
     // Subscribe to Status notifications — payloads are encrypted too.
     if (chrStatus) {
       await chrStatus.startNotifications();
@@ -2863,7 +3253,6 @@ function onDisconnected() {
   log('切断されました', 'err');
   setBleUi(false);
   clearInterval(batteryPollTimer); batteryPollTimer = null;
-  clearInterval(svPosPollTimer); svPosPollTimer = null;
   clearInterval(audioMetricsTimer); audioMetricsTimer = null;
   const autoEl = document.getElementById('audio-metrics-autorefresh');
   if (autoEl) autoEl.checked = false;
@@ -2871,9 +3260,7 @@ function onDisconnected() {
   ledStateLoaded = false;
   clearTimeout(micLipWriteTimer); micLipWriteTimer = null;
   micLipLoaded = false;
-  svRangeOn = false;
-  svLiveYaw = svLivePitch = -1;
-  chrSsid = chrPass = chrKey = chrApply = chrStatus = chrKx = chrEn = chrRtpEn = chrJttsIdleEn = chrJtts = chrOtaCtrl = chrOtaData = chrProvider = chrGeminiKey = chrXiaozhiUrl = chrXiaozhiToken = chrFaceConfig = chrBattery = chrBatGauge = chrServoEnabled = chrMcpToken = chrLtConfig = chrServoLimits = chrServoRangeMode = chrServoPositions = chrBoardKind = chrWifiIp = chrWifiMac = chrAudioCtrl = chrAudioData = chrAudioCredit = chrAudioMetrics = chrLedState = chrMicLipGain = chrLedMouthSync = chrLipSyncMode = chrMicLipAgc = chrOperationMode = chrAudioOutput = chrBargeIn = chrAvatarBc = null;
+  chrSsid = chrPass = chrKey = chrApply = chrStatus = chrKx = chrEn = chrRtpEn = chrJttsIdleEn = chrJtts = chrOtaCtrl = chrOtaData = chrProvider = chrGeminiKey = chrXiaozhiUrl = chrXiaozhiToken = chrFaceConfig = chrBattery = chrBatGauge = chrServoEnabled = chrMcpToken = chrLtConfig = chrServoLimits = chrServoRangeMode = chrServoPositions = chrBoardKind = chrWifiIp = chrWifiMac = chrAudioCtrl = chrAudioData = chrAudioCredit = chrAudioMetrics = chrLedState = chrMicLipGain = chrLedMouthSync = chrLipSyncMode = chrMicLipAgc = chrSpeakerVolume = chrJttsSay = chrOperationMode = chrAudioOutput = chrBargeIn = chrAvatarBc = null;
   if (typeof refreshAvbcButton === 'function') refreshAvbcButton();
   boardKind = null;
   aesKey = null;
@@ -2887,14 +3274,15 @@ function onDisconnected() {
   delete document.getElementById('operation-mode').dataset.initial;
   delete document.getElementById('audio-output').dataset.initial;
   delete document.getElementById('barge-in-enabled').dataset.initial;
+  delete document.getElementById('prox-enabled').dataset.initial;
   delete document.getElementById('bat-gauge-enabled').dataset.initial;
+  delete document.getElementById('startup-arpeggio-enabled').dataset.initial;
   delete document.getElementById('servo-enabled').dataset.initial;
   delete document.getElementById('provider').dataset.initial;
   jttsInitialJson = '';
   servoLimitsInitial = '';
   writeJttsForm('');
-  updateSvCaptureUi();
-  document.getElementById('sv-live-pos').textContent = 'Yaw: -- (--°)   Pitch: -- (--°)';
+  servoCal.reset(); // stop the position poll + idle display + re-gate buttons
   document.getElementById('btn-ota').disabled = true;
   if (!otaInFlight) {
     document.getElementById('ota-bar-fill').style.width = '0';
@@ -3048,6 +3436,17 @@ document.getElementById('btn-apply').addEventListener('click', async () => {
       log(`バージインを ${biCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
     }
 
+    // Proximity: immediate on the device (no Apply); push only on change.
+    if (chrProximity) {
+      const pv = StackchanSettings.proxFormValues();
+      const pjson = JSON.stringify(pv);
+      if (document.getElementById('prox-enabled').dataset.initial !== pjson) {
+        await writeEncrypted(chrProximity, proxEncode(pv));
+        document.getElementById('prox-enabled').dataset.initial = pjson;
+        log(`近接の設定を送信 (near=${pv.near} far=${pv.far} hold=${pv.hold_ms}ms cooldown=${pv.cooldown_s}s) — 即時反映`, 'ok');
+      }
+    }
+
     // Device name: only push when the input actually differs from the
     // value we loaded at handshake. Empty new value is meaningful — it
     // resets to the auto-generated name.
@@ -3077,6 +3476,15 @@ document.getElementById('btn-apply').addEventListener('click', async () => {
       log(`バッテリーゲージ表示を ${bgCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
     }
 
+    // Startup arpeggio: only push if it changed AND chr is present.
+    const baCheckbox = document.getElementById('startup-arpeggio-enabled');
+    const baInitial = baCheckbox.dataset.initial;
+    const baWanted = baCheckbox.checked ? '1' : '0';
+    if (chrStartupArp && baInitial !== undefined && baInitial !== baWanted) {
+      await writeEncrypted(chrStartupArp, new Uint8Array([baCheckbox.checked ? 1 : 0]));
+      log(`起動アルペジオを ${baCheckbox.checked ? '有効' : '無効'} に切り替え`, 'ok');
+    }
+
     // Servo master enable (NVS-persisted): only push if it changed AND chr is present.
     const seCheckbox = document.getElementById('servo-enabled');
     const seInitial = seCheckbox.dataset.initial;
@@ -3097,19 +3505,10 @@ document.getElementById('btn-apply').addEventListener('click', async () => {
     }
 
     // LT timekeeper: write whatever's in the form (live apply + staged).
+    // Form -> JSON mapping shared with the Wi-Fi page (settings_common.js).
     if (chrLtConfig) {
-      const num = (id) => { const v = document.getElementById(id).value.trim(); return v === '' ? null : Number(v); };
-      const str = (id) => { const v = document.getElementById(id).value.trim(); return v === '' ? null : v; };
-      const o = {};
-      const lt_total = num('lt-total');  if (lt_total  != null && lt_total  > 0) o.total_s  = lt_total;
-      const lt_warn  = num('lt-warn');   if (lt_warn   != null && lt_warn   > 0) o.warn_s   = lt_warn;
-      const lt_rep   = num('lt-repeat'); if (lt_rep    != null && lt_rep    >= 0) o.repeat_s = lt_rep;
-      const lt_wt = str('lt-warn-text'), lt_wr = str('lt-warn-reading');
-      if (lt_wt || lt_wr) { o.warn = {}; if (lt_wt) o.warn.text = lt_wt; if (lt_wr) o.warn.reading = lt_wr; }
-      const lt_ot = str('lt-over-text'), lt_or = str('lt-over-reading');
-      if (lt_ot || lt_or) { o.over = {}; if (lt_ot) o.over.text = lt_ot; if (lt_or) o.over.reading = lt_or; }
-      if (Object.keys(o).length) {
-        const ltJson = JSON.stringify(o);
+      const ltJson = StackchanSettings.buildLtConfigJson();
+      if (ltJson) {
         await writeEncrypted(chrLtConfig, strToBytes(ltJson));
         log(`LT 設定 書き込み完了 (${ltJson.length}B)`, 'ok');
       }
@@ -3204,6 +3603,14 @@ document.getElementById('btn-ota').addEventListener('click', async () => {
   const releaseSel = document.getElementById('ota-release');
   const releaseTag = releaseSel.value;
 
+  // 機体が Wi-Fi に繋がっていれば、ブラウザ経由で BLE に流す (約 16 KiB/s、4 分弱)
+  // 代わりに機体自身に GitHub Pages から取らせる (約 150 KiB/s、30 秒以内)。
+  if (releaseTag && deviceWifiConnected) {
+    if (!confirm(`機体が Wi-Fi 経由で ${releaseTag} を取得して書き込みます。よろしいですか？`)) return;
+    performFetchOta(releaseTag);
+    return;
+  }
+
   let blob, name;
   if (releaseTag) {
     try {
@@ -3243,7 +3650,20 @@ const AV_CONTROL_IDS = ['av-brow-show', 'av-eye-r', 'av-eye-ox', 'av-eye-oy',
   'av-brow-ox', 'av-brow-oy', 'av-mouth-ox', 'av-mouth-oy',
   'av-mouth-minw', 'av-mouth-maxw', 'av-mouth-minh', 'av-mouth-maxh',
   'av-cheek-show', 'av-cheek-r', 'av-cheek-ox', 'av-cheek-oy',
+  'av-acc-0', 'av-acc-1', 'av-acc-2', 'av-acc-3', 'av-acc-4', 'av-acc-5', 'av-acc-6', 'av-acc-7',
   'av-col-face', 'av-col-bg'];
+
+// Accessory slots (FaceTuning::accessories bitmask; DSL accessory_0..7).
+// Slot 0 = collar + bell in the bundled presets; the rest are free for
+// user DSL to interpret.
+function avAccMask() {
+  let mask = 0;
+  for (let i = 0; i < 8; i++) if (avEl('av-acc-' + i).checked) mask |= (1 << i);
+  return mask;
+}
+function avSetAccMask(mask) {
+  for (let i = 0; i < 8; i++) avEl('av-acc-' + i).checked = !!(mask & (1 << i));
+}
 
 let avModule = null;     // resolved AvatarModule instance, or null when absent
 let avWriteTimer = null; // debounce handle for the BLE write
@@ -3274,6 +3694,9 @@ function avPushPreview() {
     m._avatar_set_cheeks_visible(avEl('av-cheek-show').checked ? 1 : 0);
     m._avatar_set_cheek_params(avNum('av-cheek-r'), avNum('av-cheek-ox'), avNum('av-cheek-oy'));
   }
+  if (typeof m._avatar_set_accessories === 'function') {
+    m._avatar_set_accessories(avAccMask());
+  }
   m._avatar_set_colors(avHexRgb(avEl('av-col-face').value), avHexRgb(avEl('av-col-bg').value));
 }
 
@@ -3288,6 +3711,7 @@ function avFaceConfigJson() {
     mouth_minh: avInt('av-mouth-minh'), mouth_maxh: avInt('av-mouth-maxh'),
     cheek: avEl('av-cheek-show').checked ? 1 : 0,
     cheek_r: avNum('av-cheek-r'), cheek_ox: avNum('av-cheek-ox'), cheek_oy: avNum('av-cheek-oy'),
+    acc: avAccMask(),
     face_color: avEl('av-col-face').value, bg_color: avEl('av-col-bg').value });
 }
 
@@ -3322,6 +3746,8 @@ function seedAvatarControls(json) {
   set('av-mouth-minh', o.mouth_minh); set('av-mouth-maxh', o.mouth_maxh);
   if ('cheek' in o) avEl('av-cheek-show').checked = !!o.cheek;
   set('av-cheek-r', o.cheek_r); set('av-cheek-ox', o.cheek_ox); set('av-cheek-oy', o.cheek_oy);
+  if (typeof o.acc === 'number') avSetAccMask(o.acc);
+  else if (Array.isArray(o.acc)) avSetAccMask(o.acc.reduce((m, v, i) => (v ? m | (1 << i) : m), 0));
   if (typeof o.face_color === 'string') set('av-col-face', o.face_color);
   if (typeof o.bg_color === 'string') set('av-col-bg', o.bg_color);
   avUpdateReadouts();
@@ -3378,72 +3804,35 @@ function setupAvatarPreview() {
 }
 setupAvatarPreview();
 
-// ===== Servo limits (per-servo zero + motion range) =========================
-// Defaults match the M5-base values baked into the firmware so an empty config
-// reproduces the original head behaviour.
-const SV_DEFAULTS = { yaw_zero: 460, yaw_min: -40, yaw_max: 40,
-                      pitch_zero: 620, pitch_min: -10, pitch_max: 25 };
-function readServoLimitsForm() {
-  const num = (id, def) => {
-    const v = parseInt(document.getElementById(id).value, 10);
-    return Number.isFinite(v) ? v : def;
-  };
-  return {
-    yaw_zero: num('sv-yaw-zero', SV_DEFAULTS.yaw_zero),
-    yaw_min:  num('sv-yaw-min',  SV_DEFAULTS.yaw_min),
-    yaw_max:  num('sv-yaw-max',  SV_DEFAULTS.yaw_max),
-    pitch_zero: num('sv-pitch-zero', SV_DEFAULTS.pitch_zero),
-    pitch_min:  num('sv-pitch-min',  SV_DEFAULTS.pitch_min),
-    pitch_max:  num('sv-pitch-max',  SV_DEFAULTS.pitch_max),
-  };
-}
-function canonicaliseServoLimits() { return JSON.stringify(readServoLimitsForm()); }
+// ===== Servo limits + range-setting calibration =============================
+// Form serialization and the hand-driven calibration flow (torque-off range
+// mode → live position poll → capture buttons) are shared with the Wi-Fi
+// page via settings_common.js — this page supplies the BLE transport:
+// chr ServoRangeMode write to toggle, chr ServoPositions read (2 × i16 LE
+// raw steps) for the live poll. Range mode is intentionally ephemeral — it
+// auto-OFFs device-side when the BLE session resets and is not persisted.
+const servoCal = StackchanSettings.setupServoCalibration({
+  pollMs: 250,
+  canToggle: () => !!chrServoRangeMode && aesKey != null,
+  canCapture: () => !!chrServoPositions && aesKey != null,
+  async setRangeMode(on) {
+    await writeEncrypted(chrServoRangeMode, new Uint8Array([on ? 1 : 0]));
+  },
+  async readPositions() {
+    if (!chrServoPositions || !aesKey) throw new Error('未接続');
+    const b = await readEncrypted(chrServoPositions);
+    if (b.length < 4) throw new Error('short read');
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    return { yaw: dv.getInt16(0, true), pitch: dv.getInt16(2, true) };
+  },
+});
+
+function canonicaliseServoLimits() { return servoCal.formJson(); }
 function seedServoLimits(json) {
-  let o = { ...SV_DEFAULTS };
-  if (json) { try { Object.assign(o, JSON.parse(json)); } catch (e) {} }
-  document.getElementById('sv-yaw-zero').value   = o.yaw_zero;
-  document.getElementById('sv-yaw-min').value    = o.yaw_min;
-  document.getElementById('sv-yaw-max').value    = o.yaw_max;
-  document.getElementById('sv-pitch-zero').value = o.pitch_zero;
-  document.getElementById('sv-pitch-min').value  = o.pitch_min;
-  document.getElementById('sv-pitch-max').value  = o.pitch_max;
+  servoCal.seedForm(json);
   servoLimitsInitial = canonicaliseServoLimits();
 }
-
-// ===== Servo range-setting mode (hand-driven calibration) ===================
-//
-// While range mode is ON the device's servo task drops torque so the user can
-// move the head by hand, and the ServoPositions characteristic returns the
-// live raw step of each axis. The capture buttons read the latest live raw
-// and either set the per-axis zero directly (zero button) or compute
-// (raw - zero) * 5/16 → degrees (min / max buttons) and write into the form
-// inputs. The final "保存 & 再起動" persists the resulting limits as usual.
-//
-// Range mode is intentionally local-only / ephemeral — it auto-OFFs on
-// disconnect (device-side, when the BLE session resets) and is not persisted.
-
-let svPosPollTimer = null;
-let svRangeOn = false;
-let svLiveYaw = -1, svLivePitch = -1;
-
-function updateSvCaptureUi() {
-  const ok = svRangeOn && !!chrServoPositions && aesKey != null;
-  for (const id of ['sv-cap-yaw-zero','sv-cap-yaw-min','sv-cap-yaw-max',
-                    'sv-cap-pitch-zero','sv-cap-pitch-min','sv-cap-pitch-max']) {
-    const el = document.getElementById(id);
-    if (el) el.disabled = !ok;
-  }
-  const btn = document.getElementById('sv-range-mode');
-  if (btn) {
-    btn.textContent = '範囲設定モード: ' + (svRangeOn ? 'ON' : 'OFF');
-    btn.disabled = !chrServoRangeMode || !aesKey;
-  }
-}
-
-function rawDeltaToDeg(raw, zero) {
-  const d = (raw - zero) * 5 / 16;
-  return Math.round(d);
-}
+function updateSvCaptureUi() { servoCal.refreshUi(); }
 
 // ===== LED state (BLE chr 0x20) ==============================================
 //
@@ -3553,6 +3942,44 @@ function scheduleMicLipWrite() {
   micLipWriteTimer = setTimeout(writeMicLipGain, 150);
 }
 
+// Speaker volume (BLE chr 0x2c). 0..200 percent, debounced live write.
+let speakerVolumeWriteTimer = null;
+let speakerVolumeLoaded = false;
+
+async function loadSpeakerVolume() {
+  if (!chrSpeakerVolume || !aesKey) return;
+  try {
+    const b = await readEncrypted(chrSpeakerVolume);
+    if (b.length < 2) return;
+    const pct = b[0] | (b[1] << 8);
+    speakerVolumeLoaded = false;
+    document.getElementById('speaker-volume').value = String(pct);
+    document.getElementById('speaker-volume-value').textContent = String(pct);
+    speakerVolumeLoaded = true;
+  } catch (e) {
+    log(`スピーカー音量 設定の取得失敗: ${e?.message ?? e}`, 'err');
+  }
+}
+
+async function writeSpeakerVolume() {
+  if (!chrSpeakerVolume || !aesKey) return;
+  let pct = parseInt(document.getElementById('speaker-volume').value, 10) || 0;
+  if (pct < 0) pct = 0;
+  if (pct > 200) pct = 200;
+  const payload = new Uint8Array([pct & 0xff, (pct >> 8) & 0xff]);
+  try {
+    await writeEncrypted(chrSpeakerVolume, payload);
+  } catch (e) {
+    log(`スピーカー音量 設定の書き込み失敗: ${e?.message ?? e}`, 'err');
+  }
+}
+
+function scheduleSpeakerVolumeWrite() {
+  if (!speakerVolumeLoaded) return;
+  clearTimeout(speakerVolumeWriteTimer);
+  speakerVolumeWriteTimer = setTimeout(writeSpeakerVolume, 150);
+}
+
 // ===== Audio pipeline metrics (BLE chr 0x1f) =================================
 //
 // One-shot read of the JSON snapshot left by the conversation task at the end
@@ -3628,78 +4055,6 @@ function setAudioMetricsAutoRefresh(on) {
   }
 }
 
-async function refreshServoPositions() {
-  if (!chrServoPositions || !aesKey) return;
-  try {
-    const b = await readEncrypted(chrServoPositions);
-    if (b.length < 4) return;
-    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    svLiveYaw = dv.getInt16(0, true);
-    svLivePitch = dv.getInt16(2, true);
-    const zy = parseInt(document.getElementById('sv-yaw-zero').value, 10) || SV_DEFAULTS.yaw_zero;
-    const zp = parseInt(document.getElementById('sv-pitch-zero').value, 10) || SV_DEFAULTS.pitch_zero;
-    const yStr = svLiveYaw >= 0 ? `${svLiveYaw} (${rawDeltaToDeg(svLiveYaw, zy)>=0?'+':''}${rawDeltaToDeg(svLiveYaw, zy)}°)` : '--';
-    const pStr = svLivePitch >= 0 ? `${svLivePitch} (${rawDeltaToDeg(svLivePitch, zp)>=0?'+':''}${rawDeltaToDeg(svLivePitch, zp)}°)` : '--';
-    document.getElementById('sv-live-pos').textContent = `Yaw: ${yStr}   Pitch: ${pStr}`;
-  } catch (e) {
-    // Transient — leave the last reading visible.
-  }
-}
-
-async function setServoRangeMode(on) {
-  if (!chrServoRangeMode || !aesKey) return;
-  try {
-    await writeEncrypted(chrServoRangeMode, new Uint8Array([on ? 1 : 0]));
-    svRangeOn = on;
-    updateSvCaptureUi();
-    clearInterval(svPosPollTimer); svPosPollTimer = null;
-    if (on) {
-      svPosPollTimer = setInterval(refreshServoPositions, 250);
-      log('範囲設定モード: ON (サーボの力が抜けます)', 'ok');
-      refreshServoPositions();
-    } else {
-      log('範囲設定モード: OFF');
-      svLiveYaw = svLivePitch = -1;
-      document.getElementById('sv-live-pos').textContent = 'Yaw: -- (--°)   Pitch: -- (--°)';
-    }
-  } catch (e) {
-    log(`範囲設定モード切替失敗: ${e.message}`, 'err');
-  }
-}
-
-document.getElementById('sv-range-mode').addEventListener('click', () => {
-  setServoRangeMode(!svRangeOn);
-});
-
-function setNumInput(id, v) {
-  const el = document.getElementById(id);
-  el.value = v;
-  // Re-flow the live °-display since the zero just moved.
-  refreshServoPositions();
-}
-function captureYaw(which) {
-  if (svLiveYaw < 0) { log('まだサーボ位置を取得できていません', 'err'); return; }
-  if (which === 'zero') setNumInput('sv-yaw-zero', svLiveYaw);
-  else {
-    const z = parseInt(document.getElementById('sv-yaw-zero').value, 10) || SV_DEFAULTS.yaw_zero;
-    setNumInput(which === 'min' ? 'sv-yaw-min' : 'sv-yaw-max', rawDeltaToDeg(svLiveYaw, z));
-  }
-}
-function capturePitch(which) {
-  if (svLivePitch < 0) { log('まだサーボ位置を取得できていません', 'err'); return; }
-  if (which === 'zero') setNumInput('sv-pitch-zero', svLivePitch);
-  else {
-    const z = parseInt(document.getElementById('sv-pitch-zero').value, 10) || SV_DEFAULTS.pitch_zero;
-    setNumInput(which === 'min' ? 'sv-pitch-min' : 'sv-pitch-max', rawDeltaToDeg(svLivePitch, z));
-  }
-}
-document.getElementById('sv-cap-yaw-zero').addEventListener('click', () => captureYaw('zero'));
-document.getElementById('sv-cap-yaw-min').addEventListener('click',  () => captureYaw('min'));
-document.getElementById('sv-cap-yaw-max').addEventListener('click',  () => captureYaw('max'));
-document.getElementById('sv-cap-pitch-zero').addEventListener('click', () => capturePitch('zero'));
-document.getElementById('sv-cap-pitch-min').addEventListener('click',  () => capturePitch('min'));
-document.getElementById('sv-cap-pitch-max').addEventListener('click',  () => capturePitch('max'));
-
 // Audio metrics: manual reload + optional 2-s auto-refresh.
 document.getElementById('btn-audio-metrics-reload').addEventListener('click', () => readAudioMetrics());
 document.getElementById('audio-metrics-autorefresh').addEventListener('change', (e) => {
@@ -3726,6 +4081,137 @@ document.getElementById('mic-lip-input').addEventListener('input', (e) => {
 document.getElementById('mic-lip-output').addEventListener('input', (e) => {
   document.getElementById('mic-lip-output-value').textContent = String(e.target.value);
   scheduleMicLipWrite();
+});
+
+// Speaker volume slider: same debounced-write pattern.
+document.getElementById('speaker-volume').addEventListener('input', (e) => {
+  document.getElementById('speaker-volume-value').textContent = String(e.target.value);
+  scheduleSpeakerVolumeWrite();
+});
+
+// JTTS test-speak: encrypt + write the kana text to chr 0x2d. Device
+// spawns a worker that synthesises + plays through M5.Speaker.
+async function sayJtts(text) {
+  if (!chrJttsSay || !aesKey) return;
+  text = text.trim();
+  if (!text) return;
+  // Match the device-side 192-byte cap (encrypted overhead leaves
+  // plenty of margin under the 484 B encrypted-write max).
+  const utf8 = enc.encode(text);
+  if (utf8.length > 192) {
+    log('jtts 試し発話: 192 バイトを超えています', 'err');
+    return;
+  }
+  try {
+    await writeEncrypted(chrJttsSay, utf8);
+    log(`jtts 試し発話: 「${text}」`, 'ok');
+  } catch (e) {
+    log(`jtts 試し発話 失敗: ${e?.message ?? e}`, 'err');
+  }
+}
+
+// ===== sanoTTS-jp weights over BLE (chr 0x2f) ================================
+let sanoTtsPollTimer = null;
+
+function refreshSanoTtsSection(connected) {
+  const on = !!(connected && chrSanoTts && aesKey);
+  for (const id of ['btn-sanotts-fetch', 'btn-sanotts-refresh', 'btn-sanotts-clear']) {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !on;
+  }
+  if (!on) {
+    if (sanoTtsPollTimer) { clearInterval(sanoTtsPollTimer); sanoTtsPollTimer = null; }
+    const st = document.getElementById('sanotts-status');
+    if (st) st.textContent = connected ? '(このファームウェアは BLE からの sanoTTS 操作に未対応)' : '—';
+  } else {
+    readSanoTtsStatus().catch(() => {});
+  }
+}
+
+function renderSanoTtsStatus(s) {
+  const el = document.getElementById('sanotts-status');
+  if (!el) return;
+  const kb = (n) => (n / 1024).toFixed(0) + ' KiB';
+  if (s.supported === false) {
+    el.textContent = 'このファームウェアには sanoTTS エンジンが入っていません (取得不可)';
+    return (s.fetch || {}).state;
+  }
+  let text = s.loaded ? `保存済み・ロード済み (${kb(s.stored)} / 領域 ${kb(s.capacity)})`
+           : (s.stored ? `保存済み (${kb(s.stored)}) だが未ロード` : `未保存 (領域 ${kb(s.capacity)})`);
+  const f = s.fetch || {};
+  if (f.state === 'running') text += ` — 取得中: ${f.release}/${f.file}`;
+  else if (f.state === 'error') text += ` — 取得失敗: ${f.error || '?'}`;
+  else if (f.state === 'done') text += ` — 取得完了: ${f.release}/${f.file}`;
+  el.textContent = text;
+  return f.state;
+}
+
+async function readSanoTtsStatus() {
+  if (!chrSanoTts || !aesKey) return null;
+  const s = JSON.parse(dec.decode(await readEncrypted(chrSanoTts)));
+  return renderSanoTtsStatus(s);
+}
+
+function startSanoTtsPoll() {
+  if (sanoTtsPollTimer) clearInterval(sanoTtsPollTimer);
+  let ticks = 0;
+  sanoTtsPollTimer = setInterval(async () => {
+    ticks++;
+    try {
+      const state = await readSanoTtsStatus();
+      if (state !== 'running' || ticks > 120) {
+        clearInterval(sanoTtsPollTimer); sanoTtsPollTimer = null;
+        log(state === 'done' ? 'sanoTTS 重みを取得+保存しました' : `sanoTTS 取得: ${state}`, state === 'done' ? 'ok' : 'err');
+      }
+    } catch (e) {
+      clearInterval(sanoTtsPollTimer); sanoTtsPollTimer = null;
+      log(`sanoTTS 状態取得 失敗: ${e?.message ?? e}`, 'err');
+    }
+  }, 2000);
+}
+
+async function sanoTtsCommand(cmd) {
+  if (!chrSanoTts || !aesKey) return false;
+  try {
+    await writeEncrypted(chrSanoTts, enc.encode(JSON.stringify(cmd)));
+    return true;
+  } catch (e) {
+    log(`sanoTTS ${cmd.op} 失敗: ${e?.message ?? e} (機体側が拒否 — Wi-Fi 未接続 / 取得中 など。状態を更新して確認)`, 'err');
+    readSanoTtsStatus().catch(() => {});
+    return false;
+  }
+}
+
+document.getElementById('btn-sanotts-fetch').addEventListener('click', async () => {
+  const release = document.getElementById('sanotts-release').value.trim();
+  const file = document.getElementById('sanotts-file').value.trim();
+  if (!release || !file) { log('sanoTTS: release と file を入力してください', 'err'); return; }
+  if (!confirm(`機体が GitHub Releases (ayutaz/sanoTTS-jp ${release}/${file}) から取得します。LICENSE-MODEL.md の条件に同意していますか？`)) return;
+  if (await sanoTtsCommand({ op: 'fetch', release, file })) {
+    log(`sanoTTS 重みの取得を開始: ${release}/${file} (機体の Wi-Fi 経由、10〜30 秒)`, 'ok');
+    startSanoTtsPoll();
+  }
+});
+document.getElementById('btn-sanotts-refresh').addEventListener('click', () => {
+  readSanoTtsStatus().catch((e) => log(`sanoTTS 状態取得 失敗: ${e?.message ?? e}`, 'err'));
+});
+document.getElementById('btn-sanotts-clear').addEventListener('click', async () => {
+  if (!confirm('保存済みの sanoTTS 重みを削除しますか？ (以後は HMM / 他エンジンにフォールバック)')) return;
+  if (await sanoTtsCommand({ op: 'clear' })) {
+    log('sanoTTS 重みを削除しました', 'ok');
+    readSanoTtsStatus().catch(() => {});
+  }
+});
+
+document.getElementById('btn-jtts-say').addEventListener('click', () => {
+  const text = document.getElementById('jtts-say-text').value;
+  sayJtts(text);
+});
+document.getElementById('jtts-say-text').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    sayJtts(e.target.value);
+  }
 });
 
 // ===== Avatar DSL editor + BLE chr 0x21 chunked transport =====================
@@ -3789,259 +4275,39 @@ async function avbcSendReset() {
   catch { return { json: null, raw: resp }; }
 }
 
-(function setupDslEditor() {
-  const srcEl = document.getElementById('dsl-src');
-  const msg = document.getElementById('dsl-msg');
-  const sendBtn = document.getElementById('btn-dsl-send');
-  const resetBtn = document.getElementById('btn-dsl-reset');
-  const presetEl = document.getElementById('dsl-preset');
-  if (!srcEl || !msg) return;
-
-  const setMsg = (txt, kind = '') => { msg.textContent = txt; msg.className = kind; };
-
-  const compilerOk = !!(window.AvatarDsl && typeof window.AvatarDsl.compile === 'function');
-  if (!compilerOk) {
-    setMsg('DSL コンパイラ バンドルが読込み失敗 (オフライン file:// では未注入)', 'err');
-  }
-
-  // Preset selector. Populated only when injection succeeded; otherwise the
-  // dropdown stays empty (Array.isArray guard).
-  const presets = Array.isArray(window.AVATAR_DSL_PRESETS) ? window.AVATAR_DSL_PRESETS : [];
-  const presetMap = {};
-  presets.forEach((p, idx) => {
-    presetMap[p.name] = p.source;
-    const opt = document.createElement('option');
-    opt.value = p.name;
-    opt.textContent = (idx === 0 ? '↻ ' : '✎ ') + p.name;
-    presetEl.appendChild(opt);
-  });
-  srcEl.value = (presets[0] && presets[0].source) ||
-                (typeof window.AVATAR_DSL_DEFAULT_SOURCE === 'string' &&
-                 !window.AVATAR_DSL_DEFAULT_SOURCE.includes('{{AVATAR_DSL_DEFAULT_SOURCE}}')
-                   ? window.AVATAR_DSL_DEFAULT_SOURCE : '');
-  if (compilerOk) {
-    setMsg('準備完了 — Ctrl/Cmd+Enter または「コンパイル & 送信」で反映');
-  }
-
-  let lastBuf = null;
-
-  function compileNow() {
-    if (!compilerOk) {
-      setMsg('DSL コンパイラ が読込めていないためコンパイルできません', 'err');
-      return null;
+// Editor UI (compile / presets / downloads / .avdsl load / .avbc direct
+// send) is shared with the Wi-Fi page via settings_common.js — this page
+// only supplies the BLE transport adapter. avbcSendBytecode's response
+// JSON ({state, received, error}) is normalised to the shared
+// {ok, saved, note, raw} shape here.
+const dslEditor = StackchanSettings.setupDslEditor({
+  isConnected: () => !!chrAvatarBc,
+  notConnectedMsg: 'BLE 未接続',
+  compilerMissingMsg: 'DSL コンパイラ バンドルが読込み失敗 (オフライン file:// では未注入)',
+  async send(u8, onProgress) {
+    const r = await avbcSendBytecode(u8, onProgress);
+    if (r.json && r.json.state === 'done') {
+      return { ok: true, saved: r.json.received, note: '', raw: r.raw };
     }
-    const t0 = performance.now();
-    let buf;
-    try { buf = window.AvatarDsl.compile(srcEl.value); }
-    catch (e) {
-      setMsg('コンパイル エラー: ' + e.message, 'err');
-      return null;
+    if (r.json && r.json.state === 'failed') {
+      return { ok: false, error: r.json.error || 'unknown', raw: r.raw };
     }
-    const compileMs = performance.now() - t0;
-    setMsg(`OK — ${buf.byteLength} bytes, コンパイル ${compileMs.toFixed(1)} ms`, 'ok');
-    lastBuf = buf;
-    return buf;
-  }
-
-  async function compileAndSend() {
-    if (!chrAvatarBc) { setMsg('BLE 未接続', 'err'); return; }
-    const buf = compileNow();
-    if (!buf) return;
-    sendBtn.disabled = true;
-    const oldText = sendBtn.textContent;
-    sendBtn.textContent = '送信中…';
-    try {
-      const r = await avbcSendBytecode(new Uint8Array(buf), (sent, total) => {
-        sendBtn.textContent = `送信中… ${sent}/${total} B`;
-      });
-      if (r.json && r.json.state === 'done') {
-        setMsg(`送信完了 — NVS に ${r.json.received} バイト保存`, 'ok');
-        log(`Avatar DSL 送信 OK (${r.json.received} B)`, 'ok');
-      } else if (r.json && r.json.state === 'failed') {
-        setMsg(`送信失敗 — ${r.json.error || 'unknown'}`, 'err');
-        log(`Avatar DSL 送信失敗: ${r.json.error}`, 'err');
-      } else {
-        setMsg('送信完了 — レスポンス: ' + r.raw, 'ok');
-        log('Avatar DSL 送信 OK', 'ok');
-      }
-    } catch (e) {
-      setMsg('送信エラー: ' + e.message, 'err');
-      log('Avatar DSL 送信 失敗: ' + e.message, 'err');
-    } finally {
-      sendBtn.textContent = oldText;
-      sendBtn.disabled = !chrAvatarBc;
-    }
-  }
-
-  sendBtn.addEventListener('click', compileAndSend);
-  // Ctrl/Cmd+Enter inside the textarea triggers compile+send.
-  srcEl.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      compileAndSend();
-    }
-  });
-
-  // Preset selector: load source + send. For the first preset (= firmware
-  // embedded default) issue a reset (op=0xff) instead of re-uploading the
-  // same bytecode — leaves the NVS slot empty so future boots use the
-  // embedded copy without any persisted override.
-  presetEl.addEventListener('change', async () => {
-    const name = presetEl.value;
-    const src = presetMap[name];
-    if (src == null) return;
-    srcEl.value = src;
-    lastBuf = null;
-    if (!chrAvatarBc) { setMsg('BLE 未接続 — テキストだけ反映しました', 'err'); return; }
-    if (presets[0] && name === presets[0].name) {
-      try {
-        const r = await avbcSendReset();
-        setMsg(`プリセット「${name}」を読込み — 実機を内蔵デフォルトに復帰 (${r.raw})`, 'ok');
-        log(`Avatar DSL プリセット ${name} (reset)`, 'ok');
-      } catch (e) {
-        setMsg('リセット失敗: ' + e.message, 'err');
-      }
-    } else {
-      await compileAndSend();
-    }
-  });
-
-  resetBtn.addEventListener('click', async () => {
-    if (!chrAvatarBc) { setMsg('BLE 未接続', 'err'); return; }
-    if (!confirm('実機の顔を firmware 内蔵 デフォルトに戻します (NVS の override を削除)。よろしいですか?')) return;
-    const oldText = resetBtn.textContent;
-    resetBtn.disabled = true;
-    resetBtn.textContent = '送信中…';
-    try {
-      const r = await avbcSendReset();
-      setMsg(`実機をデフォルト顔に戻しました (${r.raw})`, 'ok');
-      log('Avatar DSL リセット', 'ok');
-    } catch (e) {
-      setMsg('リセット失敗: ' + e.message, 'err');
-      log('Avatar DSL リセット失敗: ' + e.message, 'err');
-    } finally {
-      resetBtn.textContent = oldText;
-      resetBtn.disabled = !chrAvatarBc;
-    }
-  });
-
-  document.getElementById('btn-dsl-download').addEventListener('click', () => {
-    let buf = lastBuf;
-    if (!buf) buf = compileNow();
-    if (!buf) return;
-    const blob = new Blob([buf], { type: 'application/octet-stream' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'face.avbc';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
-
-  document.getElementById('btn-dsl-download-src').addEventListener('click', () => {
-    const blob = new Blob([srcEl.value], { type: 'text/plain;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'face.avdsl';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
-
-  document.getElementById('dsl-load').addEventListener('change', (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
-    const r = new FileReader();
-    r.onload = () => {
-      srcEl.value = r.result;
-      setMsg('読込みました — 「コンパイル & 送信」で実機に反映してください');
-    };
-    r.readAsText(f);
-    e.target.value = '';
-  });
-
-  // .avbc 直接送信 — for users who already have a compiled bytecode (e.g.
-  // downloaded from the wasm preview or shared by someone else). Skips the
-  // in-browser compiler entirely.
-  document.getElementById('avbc-file').addEventListener('change', async (e) => {
-    const f = e.target.files[0];
-    e.target.value = '';
-    if (!f) return;
-    if (!chrAvatarBc) { setMsg('BLE 未接続', 'err'); return; }
-    const buf = new Uint8Array(await f.arrayBuffer());
-    setMsg(`${f.name} (${buf.length} B) を送信中…`);
-    try {
-      const r = await avbcSendBytecode(buf, (sent, total) => {
-        setMsg(`${f.name} 送信中… ${sent}/${total} B`);
-      });
-      if (r.json && r.json.state === 'done') {
-        setMsg(`${f.name} 送信完了 — NVS に ${r.json.received} バイト保存`, 'ok');
-        log(`Avatar .avbc 送信 OK (${r.json.received} B)`, 'ok');
-      } else if (r.json && r.json.state === 'failed') {
-        setMsg(`${f.name} 送信失敗 — ${r.json.error || 'unknown'}`, 'err');
-      } else {
-        setMsg(`${f.name} 送信完了 — ${r.raw}`, 'ok');
-      }
-      lastBuf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    } catch (err) {
-      setMsg('送信エラー: ' + err.message, 'err');
-      log('Avatar .avbc 送信 失敗: ' + err.message, 'err');
-    }
-  });
-})();
+    return { ok: true, saved: null, raw: r.raw };
+  },
+  async reset() {
+    const r = await avbcSendReset();
+    return { raw: r.raw };
+  },
+});
 
 function refreshAvbcButton() {
-  // Gate the DSL editor's send / reset buttons on BLE connection state. The
-  // file picker buttons stay enabled (they prompt the user pre-connect too).
-  const sendBtn = document.getElementById('btn-dsl-send');
-  const resetBtn = document.getElementById('btn-dsl-reset');
-  const presetEl = document.getElementById('dsl-preset');
-  const compilerOk = !!(window.AvatarDsl && typeof window.AvatarDsl.compile === 'function');
-  if (sendBtn) sendBtn.disabled = !(chrAvatarBc && compilerOk);
-  if (resetBtn) resetBtn.disabled = !chrAvatarBc;
-  if (presetEl) presetEl.disabled = !chrAvatarBc;
+  if (dslEditor) dslEditor.refreshButtons();
 }
 
-// MCP API token: random-generate / show / clear. The "clear" path sets a
-// data-cleared marker so the apply path POSTs an empty body explicitly
-// rather than treating an empty field as "leave as-is".
-const MCP_TOKEN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-function generateMcpToken(len = 32) {
-  const out = new Uint8Array(len);
-  crypto.getRandomValues(out);
-  let s = '';
-  for (let i = 0; i < len; ++i) {
-    s += MCP_TOKEN_ALPHABET[out[i] % MCP_TOKEN_ALPHABET.length];
-  }
-  return s;
-}
-document.getElementById('btn-mcp-token-gen').addEventListener('click', () => {
-  const el = document.getElementById('mcp-token');
-  el.value = generateMcpToken();
-  el.type = 'text';
-  delete el.dataset.cleared;
-});
-document.getElementById('btn-mcp-token-show').addEventListener('click', () => {
-  const el = document.getElementById('mcp-token');
-  el.type = (el.type === 'password') ? 'text' : 'password';
-});
-document.getElementById('btn-mcp-token-clear').addEventListener('click', () => {
-  const el = document.getElementById('mcp-token');
-  el.value = '';
-  el.type = 'password';
-  el.dataset.cleared = '1';
-});
-
-// Auth password "クリア" — same UX as MCP token. On Apply, sends an empty
-// string which disables the auth gate at the next reboot.
-document.getElementById('btn-auth-password-clear').addEventListener('click', () => {
-  if (!confirm('認証なし (空欄) に戻します。保存 & 再起動で反映されます。よろしいですか?')) {
-    return;
-  }
-  const el = document.getElementById('auth-password');
-  el.value = '';
-  el.dataset.cleared = '1';
-  const hintEl = document.getElementById('auth-password-state');
-  if (hintEl) hintEl.textContent = '(クリア予約 — 保存で空欄を送信)';
-});
+// MCP API token gen/show/clear + auth-password clear — shared with the
+// Wi-Fi page (settings_common.js). The clear paths set dataset.cleared so
+// the Apply path sends an explicit empty value.
+StackchanSettings.setupSecretFields();
 
 // ===== Battery (READ + poll) ================================================
 // Decode the 5-byte Battery payload [mV u16 LE][mA i16 LE][pct i8] into a label.
@@ -4072,26 +4338,7 @@ async function refreshBattery() {
 // <details> stack (see plan-md-lucky-dongarra.md). All existing section IDs
 // (#avatar-section, #led-section, etc.) live inside their respective panels so
 // no event listener or chr-probing code needed to change.
-(function setupTabs() {
-  const tabs = document.querySelectorAll('.tabs button[data-tab]');
-  const panels = document.querySelectorAll('.tab-panel[data-tab]');
-  const LS_KEY = 'stackchan.settings.ble.activeTab';
-  function activate(name) {
-    let found = false;
-    tabs.forEach(b => {
-      const on = b.dataset.tab === name;
-      b.classList.toggle('active', on);
-      if (on) found = true;
-    });
-    if (!found) return;
-    panels.forEach(p => p.classList.toggle('active', p.dataset.tab === name));
-    try { localStorage.setItem(LS_KEY, name); } catch {}
-  }
-  tabs.forEach(b => b.addEventListener('click', () => activate(b.dataset.tab)));
-  let saved = null;
-  try { saved = localStorage.getItem(LS_KEY); } catch {}
-  if (saved) activate(saved);
-})();
+StackchanSettings.setupTabs('stackchan.settings.ble.activeTab');
 </script>
 </body>
 </html>

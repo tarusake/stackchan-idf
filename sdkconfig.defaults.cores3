@@ -16,22 +16,41 @@ CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
 # unlocks components/board/camera_gc0308.cpp. Pin defaults live in
 # components/board/Kconfig and target the CoreS3 mainboard wiring.
 #
-# Temporarily disabled: enabling this re-triggers the lgfx i2c mutex
+# Re-enabled for the settings-page one-shot capture (GET /api/camera/capture).
+# History: the boot-time QR test used to re-trigger the lgfx i2c mutex
 # priority-disinherit assert (tasks.c:5147) ~38 s into boot, around the time
 # GC0308 SCCB init runs on the same pins (G11/G12) as M5.In_I2C / led_strip.
 # CameraGc0308::begin() calls m5::In_I2C.release() before esp_camera_init,
 # but that does not stop other tasks (led refresh, touch poll, py32 LED
-# refresh) from racing on the lgfx mutex during SCCB activity. Re-enable
-# after the bus ownership story is sorted (likely: gate led / touch / py32
-# I2C calls behind a "camera-active" flag, or migrate them off the shared
-# lgfx i2c instance entirely).
+# refresh) from racing on the lgfx mutex during SCCB activity.
+# The one-shot capture keeps the SCCB window to ~1 s per button press (vs a
+# continuously-running QR scan), which is the current exposure while the bus
+# ownership story gets sorted properly (gate led / touch / py32 I2C behind a
+# "camera-active" flag, or migrate them off the shared lgfx i2c instance).
+# STACKCHAN_QR_TEST_AT_BOOT stays OFF — do not flip it back on without
+# revisiting the race.
+# 2026-09-15: カメラは実質未使用のため無効化 (内部 RAM が約 20 KB 空く)。戻すときは y に。
 CONFIG_STACKCHAN_CAMERA_ENABLED=n
-# Put the per-frame DMA bounce in PSRAM so the QVGA grayscale buffer
-# (≈75 KiB) doesn't fight the steady ~10 KiB internal-RAM headroom that
-# TLS / esp-aes / NimBLE already lean on. ESP32-S3 specific knob in
-# esp32-camera — safe to set unconditionally here because the cores3 profile
-# is the only one that flips STACKCHAN_CAMERA_ENABLED to y.
-CONFIG_CAMERA_PSRAM_DMA=y
+# DMA path selection (ESP32-S3 knob in esp32-camera).
+#   y: EDMA writes each line straight into the PSRAM framebuffer.
+#   n: DMA lands in small internal-RAM bounce buffers; the cam task memcpys
+#      into the PSRAM fb.
+# Direct-to-PSRAM (y) worked for the 1 B/px grayscale QR path, but at
+# RGB565's 2 B/px the EDMA writes lose the PSRAM bus to concurrent traffic
+# (Quad PSRAM @80 MHz is ~40 MB/s total; NimBLE pools + heap live there
+# too) and captured frames arrive with bands of torn pixels — confirmed on
+# hardware 2026-07-03, even with the render task quiesced. Bounce mode (n)
+# absorbs bus-arbitration stalls in internal RAM at the cost of a few KiB
+# of DMA buffers; the 12 KiB internal-RAM floor check in
+# CameraGc0308::begin() still gates the init.
+CONFIG_CAMERA_PSRAM_DMA=n
+# Bounce-buffer sizing. The esp32-camera default (32768) makes cam_dma_config
+# ask for a 30 720 B contiguous internal block — the live system's largest
+# free block is ~14 KiB, so init failed outright. 8192 shrinks the request to
+# 2 × 3 840 B halves (7 680 B total, one 6-line node per half), which fits
+# the steady-state heap with margin. Cost: an interrupt per 6 lines instead
+# of per 24 — negligible against the one-shot capture duty cycle.
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=8192
 
 # --- esp32-camera sensor selection ---
 # Disable every sensor driver except GC0308 (the only sensor on the CoreS3
@@ -59,3 +78,43 @@ CONFIG_SC030IOT_SUPPORT=n
 CONFIG_HM1055_SUPPORT=n
 CONFIG_HM0360_SUPPORT=n
 CONFIG_MEGA_CCM_SUPPORT=n
+
+# 16 MB flash: 末尾に HMM 合成の voice パーティション (4 MB) を追加した
+# パーティション表を使う。先頭は共通表と一致 (既存データ引き継ぎ)。
+# 旧表の機体では voice パーティションが見えず HMM はフォールバック動作。
+# ADR-001: 16 MB 用 Main 開発表 (旧 partitions_16mb.csv からは USB 書き込みで移行、
+# storage / voice は再アップロード)。詳細は docs/adr-001-extensible-flash-layout.md。
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_main_16mb.csv"
+
+# HMM (hts_engine) 音声合成エンジン
+CONFIG_JTTS_ENABLE_HMM=y
+# sanoTTS-jp (ニューラル TTS)。重みは flash の sanotts 領域、arena 176 KB は PSRAM。
+CONFIG_JTTS_ENABLE_SANOTTS=y
+
+# hts_engine の合成 (ラベル パース等のスタック ローカル) が main タスクの
+# 既定 8 KB を溢れさせるため増量。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+
+# ===== [ASR Phase 0] esp-sr WakeNet + AFE 実機 RAM 検証 (一時) =====
+# camera を切って内部 RAM を空け、日本語ウェイクワード「こんにちはESP」で
+# AFE+WakeNet が cores3 に載るか実測する。確定後は cores3-asr variant へ。
+CONFIG_STACKCHAN_ASR_ENABLED=y
+CONFIG_MODEL_IN_FLASH=y
+CONFIG_SR_WN_WN9L_JA_KONNICHIHAESP_TTS3=y
+CONFIG_SR_MN_CN_NONE=y
+CONFIG_SR_MN_EN_NONE=y
+# [ASR] DMA対応内部RAMの予約を増やす (mic I2S DMA + AFE + httpd 同居のため)
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+# [ASR] WiFi 静的 DMA バッファは 2026-07 に 3 / 4 まで削っていた (mic I2S DMA の
+# 連続ブロック確保のため) が、静的 RX 3 では Wi-Fi RTP の L16 48 kHz (768 kbps、
+# ~70 pkt/s) を取りこぼして再生がプチプチになる (2026-10-09 実機: μ-law 64 kbps は
+# 正常)。2f7bc82 で内部 RAM を ~40 KB 空けたので共通既定 (RX 6 / TX 10) に戻す。
+# ASR モードで mic DMA が取れなくなったら、ここではなく SPIRAM_MALLOC_RESERVE_INTERNAL
+# で調整すること。
+
+# sanoTTS: PSRAM 上の arena を読む速度を上げる実験 (2026-09-15)。キャッシュ容量は
+# 内部 RAM を食うので据え置き、ライン長だけ 64 B にする。
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# 64 KB キャッシュは 2026-09-15 に実測: RTF は 8〜10 % しか改善せず内部 RAM が
+# 1.5 KB まで枯渇 (ALLOC_FAIL) したので不採用。
+

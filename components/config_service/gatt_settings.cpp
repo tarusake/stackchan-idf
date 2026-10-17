@@ -5,6 +5,7 @@
 #include <config_service/config_store.hpp>
 #include <config_service/crypto.hpp>
 #include <config_service/ota.hpp>
+#include <config_service/staged_config.hpp>
 #include <avatar_vm/storage.hpp>
 
 #include <array>
@@ -179,6 +180,11 @@ static const ble_uuid128_t kBatteryUuid = BLE_UUID128_INIT(
 static const ble_uuid128_t kBatteryGaugeUuid = BLE_UUID128_INIT(
     0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
     0x2a, 0x4d, 0x1c, 0x7b, 0x17, 0xa0, 0xf0, 0xe3);
+// StartupArpeggio — encrypted 1-byte flag (0=silent boot, 1=play). Toggles the
+// C5–E5–G5 speaker sanity check at startup. Staged + applied on the Apply reboot.
+static const ble_uuid128_t kStartupArpeggioUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x2e, 0xa0, 0xf0, 0xe3);
 // ServoLimits — encrypted compact JSON of per-servo zero position + motion
 // range. READ returns the active JSON; WRITE stages for Apply (reboot → servo
 // task reads at startup). See main/servo_limits.hpp for the schema.
@@ -317,6 +323,47 @@ static const ble_uuid128_t kLipSyncModeUuid = BLE_UUID128_INIT(
 static const ble_uuid128_t kMicLipAgcUuid = BLE_UUID128_INIT(
     0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
     0x2a, 0x4d, 0x1c, 0x7b, 0x2b, 0xa0, 0xf0, 0xe3);
+// SpeakerVolume — encrypted R/W. 2-byte payload [pct LE u16] (0..200,
+// 100 = factory default). Live-applied via sink (no reboot).
+static const ble_uuid128_t kSpeakerVolumeUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x2c, 0xa0, 0xf0, 0xe3);
+// JttsSay — encrypted WRITE-only. UTF-8 (kana) text bytes; sink kicks
+// off a worker task that runs jtts::synthesize + M5.Speaker.playRaw.
+// Used by the settings page "話す" test button so the user can audition
+// the jtts voice without the full MCP token gate /mcp/say requires.
+static const ble_uuid128_t kJttsSayUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x2d, 0xa0, 0xf0, 0xe3);
+// SanoTts — encrypted R/W JSON. READ = status ({"loaded","stored",
+// "capacity","fetch":{"state","release","file","error"}}); WRITE = command
+// ({"op":"fetch","release":"v1.1.0","file":"saanotts-jp-v4-int8.bin"} or
+// {"op":"clear"}). The fetch runs on the device over its STA link; poll
+// READ until fetch.state leaves "running". Same job as HTTP /api/sanotts*.
+static const ble_uuid128_t kSanoTtsUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x2f, 0xa0, 0xf0, 0xe3);
+// Proximity — encrypted R/W, little-endian binary, immediate apply (no
+// Apply/reboot: the point is to tune thresholds while watching the reading).
+//   READ  (12 B): u8 enabled, u16 near, u16 far, u16 hold_ms, u8 cooldown_s,
+//                 u16 raw, u8 near_now, u8 available
+//   WRITE (8 B) : u8 enabled, u16 near, u16 far, u16 hold_ms, u8 cooldown_s
+// Values are clamped by the settings registry (near/far 0..2047, hold
+// 0..5000, cooldown 0..120). available = 0 means no sensor (non-CoreS3).
+static const ble_uuid128_t kProximityUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x30, 0xa0, 0xf0, 0xe3);
+// ProximityTuning (調整モード) — encrypted R/W, immediate apply; the sensor
+// front-end, as indices into the LTR-553 value tables (see
+// board::Ltr553Proximity::PsConfig):
+//   READ  (11 B): u8 gain, u8 led_freq, u8 led_duty, u8 led_current,
+//                 u8 pulses, u8 meas_rate, u16 offset, u16 raw, u8 saturated
+//   WRITE (8 B) : the first 8 bytes of the READ layout
+// demo_loop re-programs the chip on the next tick; the near/far thresholds
+// (chr 0x30) usually need re-tuning after a change here.
+static const ble_uuid128_t kProximityTuningUuid = BLE_UUID128_INIT(
+    0x00, 0x1f, 0x4b, 0x8d, 0x5a, 0x2c, 0x6f, 0x9e,
+    0x2a, 0x4d, 0x1c, 0x7b, 0x31, 0xa0, 0xf0, 0xe3);
 // DeviceName — encrypted R/W UTF-8 string (up to 24 bytes). Operator-set
 // override for the BLE advertising name AND the mDNS hostname seed (after
 // RFC-1123 sanitization). Empty means "use auto-generated Stackchan-XXXXXX".
@@ -339,29 +386,9 @@ static const ble_uuid128_t kAuthPasswordUuid = BLE_UUID128_INIT(
 // --- Mutable state guarded by g_mutex ---
 static SemaphoreHandle_t g_mutex = nullptr;
 
-struct StagingBuffer {
-    std::optional<std::string> ssid, password, api_key, jtts_config, gemini_api_key;
-    std::optional<std::string> xiaozhi_url, xiaozhi_token, face_config, servo_limits;
-    std::optional<bool> openai_enabled;
-    std::optional<bool> rtp_audio_enabled;
-    std::optional<bool> jtts_idle_enabled;
-    std::optional<bool> battery_gauge_enabled;
-    std::optional<bool> servo_enabled;
-    std::optional<bool> led_mouth_sync_enabled;
-    std::optional<std::string> mcp_api_token;
-    std::optional<std::string> lt_config;
-    std::optional<Provider> provider;
-    std::optional<OperationMode> operation_mode;
-    std::optional<AudioOutput> audio_output;
-    std::optional<LipSyncMode> lip_sync_mode;
-    std::optional<bool> mic_lip_agc_enabled;
-    std::optional<bool> barge_in_enabled;
-    std::optional<std::string> device_name;
-    std::optional<std::string> auth_password;
-};
 
 static DeviceConfig g_active;
-static StagingBuffer g_staging;
+static StagedConfig g_staging;
 static bool g_wifi_connected = false;
 static uint16_t g_status_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static bool g_status_subscribed = false;
@@ -382,6 +409,7 @@ static uint16_t g_enabled_handle = 0;
 static uint16_t g_rtp_enabled_handle = 0;
 static uint16_t g_jtts_idle_enabled_handle = 0;
 static uint16_t g_bat_gauge_handle = 0;
+static uint16_t g_boot_arp_handle = 0;
 static uint16_t g_servo_enabled_handle = 0;
 static uint16_t g_mcp_token_handle = 0;
 static uint16_t g_lt_config_handle = 0;
@@ -394,6 +422,15 @@ static uint16_t g_led_state_handle = 0;
 static LedStateGetter g_led_state_getter = nullptr;
 static LedStateSink g_led_state_sink = nullptr;
 static uint16_t g_mic_lip_gain_handle = 0;
+static uint16_t g_speaker_volume_handle = 0;
+static SpeakerVolumeGetter g_speaker_volume_getter = nullptr;
+static SpeakerVolumeSink   g_speaker_volume_sink   = nullptr;
+static uint16_t g_jtts_say_handle = 0;
+static JttsSayKanaSink g_jtts_say_sink = nullptr;
+static uint16_t g_sanotts_handle = 0;
+static SanoTtsStatusGetter g_sanotts_status_getter = nullptr;
+static ProximityStatusGetter g_proximity_status_getter = nullptr;
+static SanoTtsCommandSink  g_sanotts_command_sink  = nullptr;
 static MicLipGainGetter g_mic_lip_gain_getter = nullptr;
 static MicLipGainSink g_mic_lip_gain_sink = nullptr;
 static uint16_t g_led_mouth_sync_handle = 0;
@@ -402,6 +439,8 @@ static uint16_t g_audio_output_handle = 0;
 static uint16_t g_lip_sync_mode_handle = 0;
 static uint16_t g_mic_lip_agc_handle = 0;
 static uint16_t g_barge_in_enabled_handle = 0;
+static uint16_t g_proximity_handle = 0;
+static uint16_t g_proximity_tuning_handle = 0;
 static uint16_t g_device_name_handle = 0;
 static uint16_t g_auth_password_handle = 0;
 static uint16_t g_avatar_bc_handle = 0;
@@ -460,10 +499,12 @@ static bool g_servo_range_mode = false; // active state, mirrored for READ
 
 // Largest plaintext payload we accept on a single write — chosen to fit the
 // jtts config JSON comfortably. The encrypted wire form adds 12 (nonce) + 16
-// (tag) bytes; the scratch buffer below is sized accordingly. NimBLE
-// reassembles prepared writes into a single mbuf chain that ble_hs_mbuf_to_flat
-// then drops into our buffer.
-constexpr std::size_t kMaxJttsConfigBytes = 768;
+// (tag) bytes; the scratch buffer below is sized accordingly (1024-byte
+// scratch → ~996 B plaintext ceiling, so 960 leaves margin). Must match the
+// settings registry's jtts-config max_len so BLE and HTTP validate alike.
+// NimBLE reassembles prepared writes into a single mbuf chain that
+// ble_hs_mbuf_to_flat then drops into our buffer.
+constexpr std::size_t kMaxJttsConfigBytes = 960;
 
 // OTA firmware chunks are sent in 512-byte plaintext slices (~540 bytes on the
 // wire after AES-GCM framing). Comfortably under the 996-byte plaintext cap
@@ -716,6 +757,53 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             xSemaphoreGive(g_mutex);
             return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
         }
+        if (attr_handle == g_proximity_handle) {
+            ProximityStatus st;
+            if (ProximityStatusGetter getter = g_proximity_status_getter; getter != nullptr) st = getter();
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            if (!g_session.is_established()) {
+                xSemaphoreGive(g_mutex);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            const std::uint8_t buf[12] = {
+                static_cast<std::uint8_t>(g_active.proximity_enabled ? 1 : 0),
+                static_cast<std::uint8_t>(g_active.proximity_near & 0xFF),
+                static_cast<std::uint8_t>(g_active.proximity_near >> 8),
+                static_cast<std::uint8_t>(g_active.proximity_far & 0xFF),
+                static_cast<std::uint8_t>(g_active.proximity_far >> 8),
+                static_cast<std::uint8_t>(g_active.proximity_hold_ms & 0xFF),
+                static_cast<std::uint8_t>(g_active.proximity_hold_ms >> 8),
+                g_active.proximity_cooldown_s,
+                static_cast<std::uint8_t>(st.raw & 0xFF),
+                static_cast<std::uint8_t>(st.raw >> 8),
+                static_cast<std::uint8_t>(st.near ? 1 : 0),
+                static_cast<std::uint8_t>(st.available ? 1 : 0),
+            };
+            const bool ok = append_encrypted(ctxt->om, {buf, sizeof(buf)});
+            xSemaphoreGive(g_mutex);
+            return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
+        if (attr_handle == g_proximity_tuning_handle) {
+            ProximityStatus st;
+            if (ProximityStatusGetter getter = g_proximity_status_getter; getter != nullptr) st = getter();
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            if (!g_session.is_established()) {
+                xSemaphoreGive(g_mutex);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            const std::uint8_t buf[11] = {
+                g_active.proximity_gain, g_active.proximity_led_freq, g_active.proximity_led_duty,
+                g_active.proximity_led_current, g_active.proximity_pulses, g_active.proximity_meas_rate,
+                static_cast<std::uint8_t>(g_active.proximity_offset & 0xFF),
+                static_cast<std::uint8_t>(g_active.proximity_offset >> 8),
+                static_cast<std::uint8_t>(st.raw & 0xFF),
+                static_cast<std::uint8_t>(st.raw >> 8),
+                static_cast<std::uint8_t>(st.saturated ? 1 : 0),
+            };
+            const bool ok = append_encrypted(ctxt->om, {buf, sizeof(buf)});
+            xSemaphoreGive(g_mutex);
+            return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
         if (attr_handle == g_device_name_handle) {
             xSemaphoreTake(g_mutex, portMAX_DELAY);
             if (!g_session.is_established()) {
@@ -736,6 +824,17 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
                 return BLE_ATT_ERR_UNLIKELY;
             }
             const std::uint8_t byte = g_active.battery_gauge_enabled ? 1 : 0;
+            const bool ok = append_encrypted(ctxt->om, {&byte, 1});
+            xSemaphoreGive(g_mutex);
+            return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
+        if (attr_handle == g_boot_arp_handle) {
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            if (!g_session.is_established()) {
+                xSemaphoreGive(g_mutex);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            const std::uint8_t byte = g_active.startup_arpeggio_enabled ? 1 : 0;
             const bool ok = append_encrypted(ctxt->om, {&byte, 1});
             xSemaphoreGive(g_mutex);
             return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
@@ -895,6 +994,23 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             xSemaphoreGive(g_mutex);
             return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
         }
+        if (attr_handle == g_speaker_volume_handle) {
+            std::uint16_t pct = 100;
+            SpeakerVolumeGetter getter = g_speaker_volume_getter;
+            if (getter != nullptr) pct = getter();
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            if (!g_session.is_established()) {
+                xSemaphoreGive(g_mutex);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            // 2-byte payload [pct LE u16].
+            const std::array<std::uint8_t, 2> payload{
+                static_cast<std::uint8_t>(pct & 0xff),
+                static_cast<std::uint8_t>((pct >> 8) & 0xff)};
+            const bool ok = append_encrypted(ctxt->om, {payload.data(), payload.size()});
+            xSemaphoreGive(g_mutex);
+            return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
         if (attr_handle == g_avatar_bc_handle) {
             xSemaphoreTake(g_mutex, portMAX_DELAY);
             if (!g_session.is_established()) {
@@ -902,6 +1018,23 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
                 return BLE_ATT_ERR_UNLIKELY;
             }
             const std::string json = avatar_bc_status_json_locked();
+            const bool ok = append_encrypted(
+                ctxt->om,
+                {reinterpret_cast<const std::uint8_t*>(json.data()), json.size()});
+            xSemaphoreGive(g_mutex);
+            return ok ? 0 : BLE_ATT_ERR_UNLIKELY;
+        }
+        if (attr_handle == g_sanotts_handle) {
+            // Status JSON from the getter, fetched off-lock (it takes the
+            // wifi_config_service mutex internally).
+            std::string json = "{}";
+            SanoTtsStatusGetter getter = g_sanotts_status_getter;
+            if (getter != nullptr) json = getter();
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            if (!g_session.is_established()) {
+                xSemaphoreGive(g_mutex);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
             const bool ok = append_encrypted(
                 ctxt->om,
                 {reinterpret_cast<const std::uint8_t*>(json.data()), json.size()});
@@ -1098,7 +1231,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 32) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.ssid = std::move(val);
+            g_staging.set_str("ssid", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1106,7 +1239,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 64) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.password = std::move(val);
+            g_staging.set_str("password", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1114,35 +1247,35 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 256) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.api_key = std::move(val);
+            g_staging.set_str("api-key", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_enabled_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.openai_enabled = (pt[0] != 0);
+            g_staging.set_num("openai-enabled", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_rtp_enabled_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.rtp_audio_enabled = (pt[0] != 0);
+            g_staging.set_num("rtp-enabled", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_jtts_idle_enabled_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.jtts_idle_enabled = (pt[0] != 0);
+            g_staging.set_num("jtts-idle-enabled", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_led_mouth_sync_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.led_mouth_sync_enabled = (pt[0] != 0);
+            g_staging.set_num("led-mouth-sync", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1152,24 +1285,24 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.lip_sync_mode = static_cast<LipSyncMode>(pt[0]);
+            g_staging.set_num("lip-sync-mode", pt[0]);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_mic_lip_agc_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.mic_lip_agc_enabled = (pt[0] != 0);
+            g_staging.set_num("mic-lip-agc", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_operation_mode_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-            if (pt[0] > static_cast<std::uint8_t>(OperationMode::Conversation)) {
+            if (pt[0] > static_cast<std::uint8_t>(OperationMode::EspNowSender)) {
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.operation_mode = static_cast<OperationMode>(pt[0]);
+            g_staging.set_num("operation-mode", pt[0]);
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1179,22 +1312,67 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.audio_output = static_cast<AudioOutput>(pt[0]);
+            g_staging.set_num("audio-output", pt[0]);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_barge_in_enabled_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.barge_in_enabled = (pt[0] != 0);
+            g_staging.set_num("barge-in", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
+            return 0;
+        }
+        if (attr_handle == g_proximity_handle) {
+            if (pt.size() != 8) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            // Immediate apply over BLE (settings redesign Phase 2 for this
+            // chr): live config + per-key persist + change hook, same as the
+            // HTTP apply_immediate_num path. No staging, no Apply needed.
+            struct Item { const char* id; std::uint32_t value; };
+            const Item items[] = {
+                {"prox-enabled", static_cast<std::uint32_t>(pt[0] != 0 ? 1 : 0)},
+                {"prox-near", static_cast<std::uint32_t>(pt[1] | (pt[2] << 8))},
+                {"prox-far", static_cast<std::uint32_t>(pt[3] | (pt[4] << 8))},
+                {"prox-hold-ms", static_cast<std::uint32_t>(pt[5] | (pt[6] << 8))},
+                {"prox-cooldown-s", static_cast<std::uint32_t>(pt[7])},
+            };
+            for (const auto& it : items) {
+                const auto* d = registry::find(it.id);
+                if (d == nullptr) continue;
+                xSemaphoreTake(g_mutex, portMAX_DELAY);
+                d->num_set(g_active, d->clamp && it.value > d->max_value ? d->max_value : it.value);
+                const DeviceConfig snap = g_active;
+                xSemaphoreGive(g_mutex);
+                (void)store::save_one(*d, snap);
+                notify_config_change(*d, snap);
+            }
+            return 0;
+        }
+        if (attr_handle == g_proximity_tuning_handle) {
+            if (pt.size() != 8) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            struct Item { const char* id; std::uint32_t value; };
+            const Item items[] = {
+                {"prox-gain", pt[0]}, {"prox-led-freq", pt[1]}, {"prox-led-duty", pt[2]},
+                {"prox-led-current", pt[3]}, {"prox-pulses", pt[4]}, {"prox-meas-rate", pt[5]},
+                {"prox-offset", static_cast<std::uint32_t>(pt[6] | (pt[7] << 8))},
+            };
+            for (const auto& it : items) {
+                const auto* d = registry::find(it.id);
+                if (d == nullptr) continue;
+                xSemaphoreTake(g_mutex, portMAX_DELAY);
+                d->num_set(g_active, d->clamp && it.value > d->max_value ? d->max_value : it.value);
+                const DeviceConfig snap = g_active;
+                xSemaphoreGive(g_mutex);
+                (void)store::save_one(*d, snap);
+                notify_config_change(*d, snap);
+            }
             return 0;
         }
         if (attr_handle == g_device_name_handle) {
             if (pt.size() > 24) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.device_name = std::move(val);
+            g_staging.set_str("device-name", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1203,21 +1381,28 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 64) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.auth_password = std::move(val);
+            g_staging.set_str("auth-password", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_bat_gauge_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.battery_gauge_enabled = (pt[0] != 0);
+            g_staging.set_num("battery-gauge", pt[0] != 0 ? 1 : 0);
+            xSemaphoreGive(g_mutex);
+            return 0;
+        }
+        if (attr_handle == g_boot_arp_handle) {
+            if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            xSemaphoreTake(g_mutex, portMAX_DELAY);
+            g_staging.set_num("startup-arpeggio", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
         if (attr_handle == g_servo_enabled_handle) {
             if (pt.size() != 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.servo_enabled = (pt[0] != 0);
+            g_staging.set_num("servo-enabled", pt[0] != 0 ? 1 : 0);
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1226,7 +1411,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 128) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.mcp_api_token = std::move(val);
+            g_staging.set_str("mcp-token", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1234,7 +1419,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > kMaxJttsConfigBytes) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.jtts_config = std::move(val);
+            g_staging.set_str("jtts-config", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1258,7 +1443,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt[0] == static_cast<std::uint8_t>(Provider::Gemini)) p = Provider::Gemini;
             else if (pt[0] == static_cast<std::uint8_t>(Provider::XiaoZhi)) p = Provider::XiaoZhi;
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.provider = p;
+            g_staging.set_num("provider", static_cast<std::uint32_t>(p));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1266,7 +1451,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 256) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.gemini_api_key = std::move(val);
+            g_staging.set_str("gemini-api-key", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1274,7 +1459,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 256) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.xiaozhi_url = std::move(val);
+            g_staging.set_str("xiaozhi-url", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1282,7 +1467,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > 256) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.xiaozhi_token = std::move(val);
+            g_staging.set_str("xiaozhi-token", std::move(val));
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1290,7 +1475,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > kMaxJttsConfigBytes) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.face_config = val; // stage for Apply (NVS persist)
+            g_staging.set_str("face-config", val); // stage for Apply (NVS persist)
             FaceConfigSink sink = g_face_config_sink;
             xSemaphoreGive(g_mutex);
             // Live apply (no reboot). Hand the raw JSON to the app; it must not
@@ -1302,7 +1487,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > kMaxJttsConfigBytes) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.lt_config = val; // stage for Apply (NVS persist)
+            g_staging.set_str("lt-config", val); // stage for Apply (NVS persist)
             LtConfigSink sink = g_lt_config_sink;
             xSemaphoreGive(g_mutex);
             // Live apply: demo_loop polls the version and re-parses off this
@@ -1314,7 +1499,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
             if (pt.size() > kMaxJttsConfigBytes) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             std::string val(reinterpret_cast<const char*>(pt.data()), pt.size());
             xSemaphoreTake(g_mutex, portMAX_DELAY);
-            g_staging.servo_limits = std::move(val); // stage for Apply (reboot reloads)
+            g_staging.set_str("servo-limits", std::move(val)); // stage for Apply (reboot reloads)
             xSemaphoreGive(g_mutex);
             return 0;
         }
@@ -1358,6 +1543,48 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
                            (static_cast<std::uint16_t>(pt[3]) << 8);
             MicLipGainSink sink = g_mic_lip_gain_sink;
             if (sink != nullptr) sink(g);
+            return 0;
+        }
+        if (attr_handle == g_speaker_volume_handle) {
+            // 2-byte payload [pct LE u16] (0..200). Sink applies live +
+            // persists via save_speaker_volume.
+            if (pt.size() != 2) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            std::uint16_t pct = static_cast<std::uint16_t>(pt[0]) |
+                                (static_cast<std::uint16_t>(pt[1]) << 8);
+            if (pct > 200) pct = 200;
+            SpeakerVolumeSink sink = g_speaker_volume_sink;
+            if (sink != nullptr) sink(pct);
+            return 0;
+        }
+        if (attr_handle == g_jtts_say_handle) {
+            // UTF-8 (kana) bytes. Empty / too-long writes are rejected;
+            // the sink owns the rest (spawns a worker that runs jtts +
+            // M5.Speaker.playRaw). 192 B cap matches the existing
+            // /mcp/say behaviour (kMaxMcpSayBytes).
+            constexpr std::size_t kMaxJttsBytes = 192;
+            if (pt.empty() || pt.size() > kMaxJttsBytes) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            std::string_view kana{reinterpret_cast<const char*>(pt.data()), pt.size()};
+            JttsSayKanaSink sink = g_jtts_say_sink;
+            if (sink != nullptr) sink(kana);
+            return 0;
+        }
+        if (attr_handle == g_sanotts_handle) {
+            // Command JSON ({"op":"fetch",...} / {"op":"clear"}). The sink
+            // validates and kicks off the worker; an error string fails the
+            // write so the client sees it immediately (details via READ).
+            constexpr std::size_t kMaxSanoCmdBytes = 256;
+            if (pt.empty() || pt.size() > kMaxSanoCmdBytes) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            SanoTtsCommandSink sink = g_sanotts_command_sink;
+            if (sink == nullptr) return BLE_ATT_ERR_UNLIKELY;
+            const char* err = sink(std::string_view{reinterpret_cast<const char*>(pt.data()), pt.size()});
+            if (err != nullptr) {
+                ESP_LOGW(kTag, "sanotts command rejected: %s", err);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
             return 0;
         }
         if (attr_handle == g_avatar_bc_handle) {
@@ -1475,31 +1702,7 @@ static int gatt_access_cb(uint16_t /*conn_handle*/, uint16_t attr_handle,
 
             xSemaphoreTake(g_mutex, portMAX_DELAY);
             DeviceConfig merged = g_active;
-            if (g_staging.ssid) merged.wifi_ssid = *g_staging.ssid;
-            if (g_staging.password) merged.wifi_password = *g_staging.password;
-            if (g_staging.api_key) merged.openai_api_key = *g_staging.api_key;
-            if (g_staging.openai_enabled) merged.openai_enabled = *g_staging.openai_enabled;
-            if (g_staging.rtp_audio_enabled) merged.rtp_audio_enabled = *g_staging.rtp_audio_enabled;
-            if (g_staging.jtts_idle_enabled) merged.jtts_idle_enabled = *g_staging.jtts_idle_enabled;
-            if (g_staging.led_mouth_sync_enabled) merged.led_mouth_sync_enabled = *g_staging.led_mouth_sync_enabled;
-            if (g_staging.operation_mode) merged.operation_mode = *g_staging.operation_mode;
-            if (g_staging.audio_output) merged.audio_output = *g_staging.audio_output;
-            if (g_staging.lip_sync_mode) merged.lip_sync_mode = *g_staging.lip_sync_mode;
-            if (g_staging.mic_lip_agc_enabled) merged.mic_lip_agc_enabled = *g_staging.mic_lip_agc_enabled;
-            if (g_staging.barge_in_enabled) merged.barge_in_enabled = *g_staging.barge_in_enabled;
-            if (g_staging.device_name) merged.device_name = *g_staging.device_name;
-            if (g_staging.auth_password) merged.auth_password = *g_staging.auth_password;
-            if (g_staging.battery_gauge_enabled) merged.battery_gauge_enabled = *g_staging.battery_gauge_enabled;
-            if (g_staging.servo_enabled) merged.servo_enabled = *g_staging.servo_enabled;
-            if (g_staging.mcp_api_token) merged.mcp_api_token = *g_staging.mcp_api_token;
-            if (g_staging.lt_config) merged.lt_config_json = *g_staging.lt_config;
-            if (g_staging.jtts_config) merged.jtts_config_json = *g_staging.jtts_config;
-            if (g_staging.gemini_api_key) merged.gemini_api_key = *g_staging.gemini_api_key;
-            if (g_staging.xiaozhi_url) merged.xiaozhi_url = *g_staging.xiaozhi_url;
-            if (g_staging.xiaozhi_token) merged.xiaozhi_token = *g_staging.xiaozhi_token;
-            if (g_staging.face_config) merged.face_config_json = *g_staging.face_config;
-            if (g_staging.servo_limits) merged.servo_limits_json = *g_staging.servo_limits;
-            if (g_staging.provider) merged.provider = *g_staging.provider;
+            g_staging.merge_into(merged);
             xSemaphoreGive(g_mutex);
 
             auto result = store::save(merged);
@@ -1598,6 +1801,12 @@ static ble_gatt_chr_def kChrs[] = {
         .val_handle = &g_bat_gauge_handle,
     },
     {
+        .uuid = &kStartupArpeggioUuid.u,
+        .access_cb = gatt_access_cb,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_boot_arp_handle,
+    },
+    {
         .uuid = &kServoEnabledUuid.u,
         .access_cb = gatt_access_cb,
         .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
@@ -1660,6 +1869,28 @@ static ble_gatt_chr_def kChrs[] = {
         .val_handle = &g_mic_lip_gain_handle,
     },
     {
+        .uuid = &kSpeakerVolumeUuid.u,
+        .access_cb = gatt_access_cb,
+        // R / W = [pct LE u16] in 0..200 (100 = factory default). Live apply.
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_speaker_volume_handle,
+    },
+    {
+        .uuid = &kJttsSayUuid.u,
+        .access_cb = gatt_access_cb,
+        // W only — UTF-8 (kana) bytes. Sink spawns the synth+playback
+        // worker. No read (idempotent test trigger).
+        .flags = BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_jtts_say_handle,
+    },
+    {
+        .uuid = &kSanoTtsUuid.u,
+        .access_cb = gatt_access_cb,
+        // R = status JSON, W = command JSON (fetch / clear). See kSanoTtsUuid.
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_sanotts_handle,
+    },
+    {
         .uuid = &kLedMouthSyncUuid.u,
         .access_cb = gatt_access_cb,
         .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
@@ -1701,6 +1932,18 @@ static ble_gatt_chr_def kChrs[] = {
         .access_cb = gatt_access_cb,
         .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
         .val_handle = &g_barge_in_enabled_handle,
+    },
+    {
+        .uuid = &kProximityUuid.u,
+        .access_cb = gatt_access_cb,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_proximity_handle,
+    },
+    {
+        .uuid = &kProximityTuningUuid.u,
+        .access_cb = gatt_access_cb,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+        .val_handle = &g_proximity_tuning_handle,
     },
     {
         .uuid = &kDeviceNameUuid.u,
@@ -1882,6 +2125,7 @@ void set_subscribe(uint16_t conn_handle, bool subscribed)
 
 void set_wifi_connected(bool connected)
 {
+    if (g_mutex == nullptr) return;  // gatt::init() 未実行 (ASR モード等で BLE 非起動)
     xSemaphoreTake(g_mutex, portMAX_DELAY);
     g_wifi_connected = connected;
     auto st = compute_status_locked();
@@ -1917,7 +2161,7 @@ void reset_session()
     g_session.reset();
     // Any half-finished OTA must not survive a disconnect — esp_ota_abort
     // releases the partition so the bootloader keeps running the old image.
-    ota::abort();
+    ota::abort_update();
     // Same for in-flight audio streaming — abort so the decoder gets reset.
     // user_initiated = false because this is a transport-layer drop (BLE
     // disconnect), not the browser asking to abort. The sink may still
@@ -1994,6 +2238,36 @@ void set_mic_lip_gain_getter(MicLipGainGetter getter)
 void set_mic_lip_gain_sink(MicLipGainSink sink)
 {
     g_mic_lip_gain_sink = sink;
+}
+
+void set_speaker_volume_getter(SpeakerVolumeGetter getter)
+{
+    g_speaker_volume_getter = getter;
+}
+
+void set_speaker_volume_sink(SpeakerVolumeSink sink)
+{
+    g_speaker_volume_sink = sink;
+}
+
+void set_jtts_say_kana_sink(JttsSayKanaSink sink)
+{
+    g_jtts_say_sink = sink;
+}
+
+void set_proximity_status_getter(ProximityStatusGetter getter)
+{
+    g_proximity_status_getter = getter;
+}
+
+void set_sanotts_status_getter(SanoTtsStatusGetter getter)
+{
+    g_sanotts_status_getter = getter;
+}
+
+void set_sanotts_command_sink(SanoTtsCommandSink sink)
+{
+    g_sanotts_command_sink = sink;
 }
 
 void set_board_kind(std::uint8_t kind)

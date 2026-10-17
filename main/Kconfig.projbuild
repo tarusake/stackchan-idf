@@ -6,6 +6,15 @@
 
 menu "Stack-chan QR scanner (Phase 1+2 test)"
 
+
+    config STACKCHAN_ASR_ENABLED
+        bool "Enable on-device ASR (esp-sr WakeNet wake word)"
+        default n
+        help
+            [Phase 0] Bring up esp-sr AFE + WakeNet (Japanese wake word
+            "Konnichiha ESP") and log internal-RAM headroom. cores3 with
+            camera disabled. Requires a "model" partition.
+
     config STACKCHAN_QR_TEST_AT_BOOT
         bool "Auto-start QR scan ~30 s after boot"
         default n
@@ -50,5 +59,44 @@ menu "Stack-chan feature gates"
         help
             main/wifi_audio listener (UDP RTP/L16/μ-law/AAC). Allocates a
             multi-second PSRAM jitter ring; OFF for AtomS3.
+
+    config STACKCHAN_DANCE_POC
+        bool "Enable dance P0 experiment (audio + servo power-rail test)"
+        default n
+        help
+            main/dance_poc: masking を無効化して melody を鳴らしながらサーボを
+            踊らせ、サーボ移動時の突入電流でスピーカー音声がどれだけ劣化するかを
+            実機で判定する go/no-go 実験。通常モードの起動末尾で一度走る。
+            リリース ビルドでは無効のままにすること。
+
+    config STACKCHAN_ESPNOW_REMOTE_ENABLED
+        bool "Enable ESP-NOW remote-control receiver mode"
+        default y
+        help
+            OperationMode::EspNowRemote — receive M5Stack official Stack-chan
+            compatible ESP-NOW pose packets (8-byte [id, yaw, pitch, speed,
+            laser]) and drive the head servos. Pulls in components/espnow_remote
+            (espressif/esp-now) and adds the mode to the on-device / web mode
+            picker. WiFi runs on a fixed channel with no AP association, so this
+            mode does NOT start httpd / conversation. OFF to drop the esp-now
+            dependency from slim builds.
+
+
+config STACKCHAN_SANO_BENCH
+    bool "sanoTTS boot-time benchmark (before BLE / Wi-Fi start)"
+    default n
+    help
+        起動直後 (BLE / Wi-Fi / 会話などを始める前、内部 RAM が最も空いている時点) に
+        sanoTTS の重みをロードして固定の 3 文を合成し、RTF と arena の配置を
+        ログに出す。技術検証用 (cores3-sano)。通常のビルドでは n。
+
+config STACKCHAN_MIC_TAP_HOST
+    string "Mirror conversation-mode mic audio to this host over UDP (debug; empty = off)"
+    default ""
+    help
+        会話モードでサーバーへ送っているマイク音声 (PCM16 / 16 kHz / 40 ms) を、
+        指定ホストの UDP 5005 番へもコピーする。tools/mic_tap.py で受けて WAV に
+        落とし、実際にマイクに入った声の時刻・レベルをサーバーの文字起こし時刻と
+        同じ時計 (機体 ms) で突き合わせるための診断用。通常は空 (無効)。
 
 endmenu

@@ -12,6 +12,7 @@
 #include <esp_http_server.h>
 #include <esp_log.h>
 #include <esp_mac.h>
+#include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -122,25 +123,45 @@ tl::expected<void, Error> start_mdns()
     return {};
 }
 
+
 tl::expected<httpd_handle_t, Error> start_http_server()
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    // Wide enough to hold all the /api/* + /mcp/* routes (currently ~38)
-    // plus headroom for future growth. esp_http_server allocates the slot
-    // table at httpd_start, so going wider just consumes a few hundred
-    // bytes of internal RAM; the runtime cost is the slot count we actually
-    // register, not the cap.
-    cfg.max_uri_handlers = 48;
+    // Wide enough to hold all the /api/* + /mcp/* routes plus headroom for
+    // future growth. register_handlers() currently registers 64 routes
+    // (grep '    add(server,' http_handlers.cpp); a stale 48 here silently
+    // dropped the last 3 (/mcp/balloon, /mcp/state, /mcp/events) with
+    // "no slots left". esp_http_server allocates the slot table at
+    // httpd_start, so going wider just consumes a few hundred bytes of
+    // internal RAM; the runtime cost is the slot count we actually register,
+    // not the cap. add() now ESP_LOGEs on registration failure so a future
+    // count/cap drift is loud instead of silent.
+    cfg.max_uri_handlers = 96;  // /api/coredump (2) + /api/debug/crash を追加した 2026-09-17 時点で 77
     // Stack MUST live in internal RAM: the OTA control handler calls
     // esp_ota_begin → esp_partition_mmap, which disables CPU cache while
     // remapping flash. PSRAM is cached, so a PSRAM-resident stack becomes
     // unreadable during the cache-disable window and the kernel asserts
     // (cache_utils.c:152 esp_task_stack_is_sane_cache_disabled). Same
-    // constraint applies to NVS writes triggered by /api/apply. 6 KiB is
-    // enough for cJSON + esp_ota_write + the few hundred bytes of mbedtls
-    // state nothing actually uses here (no TLS in plain HTTP mode).
-    cfg.stack_size = 6144;
+    // constraint applies to NVS writes triggered by /api/apply.
+    //
+    // 12 KiB (was 6): POST /api/hmm-voice → hmm_voice::store → the hts_engine
+    // model parser (HTS_ModelSet_load) runs synchronously on THIS task, nesting
+    // ~1 KiB HTS_MAXBUFLEN token buffers several frames deep (ModelSet → Model →
+    // Tree/Question). On the old 6 KiB stack it overflowed and corrupted the
+    // adjacent httpd session struct (crash surfaced one request later in
+    // httpd_resp_set_hdr). 12 KiB clears it with margin and is proven by the
+    // .htsvoice upload path.
+    //
+    // NOT 16 KiB: a 16 KiB stack tried to also cover the on-device TLS voice
+    // fetch (mbedTLS handshake on this task), but that block can't be allocated
+    // reliably at httpd_start on this internal-RAM-tight firmware (camera + BLE
+    // + Wi-Fi init before httpd fragment internal RAM) — httpd_start then fails
+    // with ESP_ERR_HTTPD_TASK and there is NO HTTP server at all (ping works,
+    // TCP:80 dead). The server voice fetch was moved browser-side (the browser
+    // downloads from Pages and POSTs the bytes to /api/hmm-voice), so this task
+    // no longer needs the TLS headroom — only the parser's ~10 KiB.
+    cfg.stack_size = 12288;
     cfg.lru_purge_enable = true;
     // 2 sockets: SSE long-poll (held open by the Channel adapter) + one
     // regular slot for /api/*, /mcp/say, /mcp/state, etc. esp_http_server
@@ -185,6 +206,22 @@ void init_task(void* arg)
     g_server = *server;
     http::register_handlers(g_server, *current);
 
+    // Belt-and-braces seed of the STA-connected flag. notify_wifi_connected()
+    // (from IP_EVENT_STA_GOT_IP) can fire ~4 s before we reach this point;
+    // g_wifi_connected being atomic means that early notification is no longer
+    // dropped, but if the boot sequence is ever reordered so the notification
+    // predates the flag's existence entirely — or is missed for any other
+    // reason — GOT_IP does NOT re-fire, so we would stay stuck at false. Read
+    // the current STA IP directly from esp_netif here and seed the flag if we
+    // already have a lease; this makes the flag self-healing regardless of the
+    // notify/init ordering.
+    if (esp_netif_t* sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) {
+        esp_netif_ip_info_t ip{};
+        if (esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr != 0) {
+            http::set_wifi_connected(true);
+        }
+    }
+
     vTaskDelete(nullptr);
 }
 
@@ -210,16 +247,48 @@ tl::expected<void, Error> start(const config::DeviceConfig& current)
     return {};
 }
 
+bool http_started()
+{
+    return g_server != nullptr;
+}
+
+httpd_handle_t handle()
+{
+    return g_server;
+}
+
 void notify_wifi_connected(bool connected)
 {
     if (!g_started) return;
     http::set_wifi_connected(connected);
 }
 
+void set_provisioning_mode(bool active)
+{
+    // Allow the call before g_started: the http layer guards on its own
+    // mutex, and a flag set before server start is read back correctly
+    // once the first handler call comes in.
+    http::set_provisioning_mode(active);
+}
+
 void set_battery(int millivolts, int milliamps, int percent)
 {
     if (!g_started) return;
     http::set_battery(millivolts, milliamps, percent);
+}
+
+void set_settings_hooks(const config::SettingsHooks& hooks)
+{
+    http::set_servo_range_mode_sink(hooks.servo_range_mode);
+    http::set_servo_positions_getter(hooks.servo_positions);
+    http::set_audio_metrics_getter(hooks.audio_metrics);
+    http::set_led_state_getter(hooks.led_state_get);
+    http::set_led_state_sink(hooks.led_state_set);
+    http::set_mic_lip_gain_getter(hooks.mic_lip_gain_get);
+    http::set_mic_lip_gain_sink(hooks.mic_lip_gain_set);
+    http::set_speaker_volume_getter(hooks.speaker_volume_get);
+    http::set_speaker_volume_sink(hooks.speaker_volume_set);
+    http::set_board_kind(hooks.board_kind);
 }
 
 void set_servo_range_mode_sink(config::ServoRangeModeSink sink)
@@ -257,6 +326,36 @@ void set_mic_lip_gain_sink(config::MicLipGainSink sink)
     http::set_mic_lip_gain_sink(sink);
 }
 
+void set_speaker_volume_getter(config::SpeakerVolumeGetter getter)
+{
+    http::set_speaker_volume_getter(getter);
+}
+
+void set_speaker_volume_sink(config::SpeakerVolumeSink sink)
+{
+    http::set_speaker_volume_sink(sink);
+}
+
+void set_jtts_say_kana_sink(config::JttsSayKanaSink sink)
+{
+    http::set_jtts_say_kana_sink(sink);
+}
+
+void set_dance_control_sink(config::DanceControlSink sink)
+{
+    http::set_dance_control_sink(sink);
+}
+
+void set_dance_data_sink(config::DanceDataSink sink)
+{
+    http::set_dance_data_sink(sink);
+}
+
+void set_lt_state_getter(config::LtStateGetter getter)
+{
+    http::set_lt_state_getter(getter);
+}
+
 void set_board_kind(std::uint8_t kind)
 {
     http::set_board_kind(kind);
@@ -265,6 +364,66 @@ void set_board_kind(std::uint8_t kind)
 void set_avatar_bytecode_sink(AvatarBytecodeSink sink)
 {
     http::set_avatar_bytecode_sink(std::move(sink));
+}
+
+void set_voice_db_sink(VoiceDbSink sink)
+{
+    http::set_voice_db_sink(std::move(sink));
+}
+
+void set_voice_db_status_getter(VoiceDbStatusGetter getter)
+{
+    http::set_voice_db_status_getter(std::move(getter));
+}
+
+void set_hmm_voice_sink(HmmVoiceSink sink)
+{
+    http::set_hmm_voice_sink(std::move(sink));
+}
+
+void set_hmm_voice_status_getter(HmmVoiceStatusGetter getter)
+{
+    http::set_hmm_voice_status_getter(std::move(getter));
+}
+
+void set_sano_weights_sink(SanoWeightsSink sink)
+{
+    http::set_sano_weights_sink(std::move(sink));
+}
+
+const char* sano_fetch_start_async(const std::string& release, const std::string& file)
+{
+    return http::sano_fetch_start_async(release, file);
+}
+
+std::string sano_status_json()
+{
+    return http::sano_status_json();
+}
+
+const char* sano_command_json(std::string_view json)
+{
+    return http::sano_command_json(json);
+}
+
+void set_sano_weights_status_getter(SanoWeightsStatusGetter getter)
+{
+    http::set_sano_weights_status_getter(std::move(getter));
+}
+
+void set_proximity_status_getter(ProximityStatusGetter getter)
+{
+    http::set_proximity_status_getter(std::move(getter));
+}
+
+void set_camera_capture_sink(CameraCaptureSink sink)
+{
+    http::set_camera_capture_sink(std::move(sink));
+}
+
+void set_camera_reg_sink(CameraRegSink sink)
+{
+    http::set_camera_reg_sink(std::move(sink));
 }
 
 void set_mcp_say_kana_sink(McpSayKanaSink sink)

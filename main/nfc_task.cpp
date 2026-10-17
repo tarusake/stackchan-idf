@@ -223,7 +223,7 @@ void nfc_task_entry(void* arg)
             M5.Speaker.tone(kTouchBeepHz, kTouchBeepMs);
             waiting_for_card_release = true;
             state.set_balloon_text(msg, 5000);
-            state.expression.store(static_cast<int>(expression_for_balance(balance_yen)),
+            state.face.expression.store(static_cast<int>(expression_for_balance(balance_yen)),
                                    std::memory_order_relaxed);
             const std::string speech_reading = balance_speech_reading(balance_yen);
             ESP_LOGI(kTag, "speech: %s", speech_reading.c_str());
