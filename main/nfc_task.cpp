@@ -94,10 +94,10 @@ void append_under_10000_reading(std::string& out, std::uint16_t value)
 std::string balance_speech_reading(std::uint16_t balance_yen)
 {
     if (balance_yen == 0) {
-        return "ざんだかは、ぜろ、えんです";
+        return "のこり、ぜろ、えんです";
     }
 
-    std::string reading = "ざんだかは、";
+    std::string reading = "のこり、";
     const std::uint16_t man = balance_yen / 10000;
     const std::uint16_t rest = balance_yen % 10000;
     if (man > 0) {
